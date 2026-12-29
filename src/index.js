@@ -1,0 +1,6 @@
+export { Workbench } from './core/workbench.js'
+export { WorkbenchError, errorPayload } from './core/errors.js'
+export { inspectPptx, validateCandidate, canonicalXml, sha256 } from './core/pptx.js'
+export { readZipEntries, writeZipEntries } from './core/zip.js'
+export { encodePng, decodePng, solidPng } from './core/png.js'
+export * from './core/annotations.js'

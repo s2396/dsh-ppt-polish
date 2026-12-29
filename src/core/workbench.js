@@ -1,0 +1,1127 @@
+import fs from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import {
+  ADD_TYPES, INTENT_LABELS, INTENTS, MATERIAL_ROLES, MATERIAL_ROLE_LABELS, SHAPES, TOOL_LABELS, TOOLS,
+  completeness, geometryBounds, nextNumber, normalizeGeometry, prepareAnnotation,
+} from './annotations.js'
+import { WorkbenchError } from './errors.js'
+import { inspectPptx, sha256, validateCandidate } from './pptx.js'
+import { renderAnnotatedPng } from './annotate.js'
+import { decodePng } from './png.js'
+
+const TASK_RULES = [
+  '只改本轮有完成标注的页；未标注页与共享主题、母版、版式一律不得改动。',
+  '可在同一标注页内为改好标注区域顺带优化相邻元素排版、对齐与间距；不得整页重排、全篇换肤或重做主题。',
+  '只允许原生可编辑对象修改：文字保持文字、形状保持形状、图片保持图片；不得把整页压成图片，不得把已有可编辑内容整体压平为图片。',
+  '不得识别或改写图片内部文字；框在截图内部时报告未完成并保持原页不动。',
+  '表格/图表数据、SmartArt/复杂图示重排、动画/切换修改、跨页移动、整页重排或整页换风格、OCR 重建，第一版不保证；无法可靠完成时必须报告未完成及原因，不得静默改成别的东西。',
+  '文字说明与箭头方向不一致时，以文字说明为准。',
+  '不得触碰原文件或基础版本；只能修改隔离工作区里的输入副本，并把候选写到 candidatePath。',
+  '必须为每条标注交回恰好一次 done 或 not_done；not_done 必须给出非空原因。',
+]
+
+const IMAGE_SIGNATURES = [
+  { mime: 'image/png', test: (b) => b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 },
+  { mime: 'image/jpeg', test: (b) => b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  { mime: 'image/gif', test: (b) => b.length >= 6 && (b.subarray(0, 6).toString('ascii') === 'GIF87a' || b.subarray(0, 6).toString('ascii') === 'GIF89a') },
+  { mime: 'image/bmp', test: (b) => b.length >= 2 && b[0] === 0x42 && b[1] === 0x4d },
+]
+
+/** @param {Uint8Array | Buffer} bytes */
+function detectImageMime(bytes) {
+  const buf = Buffer.from(bytes)
+  for (const item of IMAGE_SIGNATURES) if (item.test(buf)) return item.mime
+  return null
+}
+
+/** @param {string} name */
+function safeFileName(name) {
+  const base = path.basename(String(name || 'file')).replace(/[^\w.\-\u4e00-\u9fff]+/g, '_').replace(/^\.+/, '_')
+  return (base || 'file').slice(0, 100)
+}
+
+/** @param {string} value */
+function stemOf(value) {
+  const base = path.basename(String(value || '演示文稿'))
+  return base.replace(/\.pptx$/i, '') || '演示文稿'
+}
+
+/** @param {string} deckId */
+function assertSafeId(deckId) {
+  if (!/^[A-Za-z0-9_-]+$/.test(String(deckId))) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+}
+
+/**
+ * @typedef {object} WorkbenchOptions
+ * @property {string} dataDir
+ * @property {{ render: (bytes: Uint8Array | Buffer, context?: any) => Promise<{ pages: Array<{ png: Uint8Array | Buffer, width?: number, height?: number }> }> }} renderer
+ * @property {{ sendPrompt: Function, withdrawPrompt?: Function, cancelTurn?: Function } | null} [bridge]
+ * @property {() => number} [clock]
+ * @property {() => string} [idGen]
+ * @property {Array<{ id: string, name: string, keywords?: string[], bytes: Uint8Array | Buffer }>} [iconLibrary]
+ * @property {{ rename?: typeof fs.rename }} [fsOps]
+ */
+
+export class Workbench {
+  /** @param {WorkbenchOptions} options */
+  constructor(options) {
+    this.dataDir = path.resolve(options.dataDir)
+    this.renderer = options.renderer
+    this.bridge = options.bridge || null
+    this.clock = options.clock || (() => Date.now())
+    this.idGen = options.idGen || (() => crypto.randomUUID())
+    this.iconLibrary = options.iconLibrary || []
+    this.rename = options.fsOps?.rename || fs.rename
+    /** @type {Map<string, any>} */
+    this.decks = new Map()
+    /** @type {Map<string, { undo: any[][], redo: any[][] }>} */
+    this.stacks = new Map()
+    /** @type {Map<string, Promise<any>>} */
+    this.queues = new Map()
+    this.ready = this.init()
+  }
+
+  /** @param {string} deckId */
+  deckDir(deckId) { assertSafeId(deckId); return path.join(this.dataDir, 'decks', deckId) }
+  /** @param {string} deckId @param {string} roundId */
+  workspaceDir(deckId, roundId) { return path.join(this.deckDir(deckId), 'rounds', roundId) }
+  /** @param {string} hash */
+  blobPath(hash) { return path.join(this.dataDir, 'blobs', hash) }
+  /** @param {string} hash @param {number} page */
+  renderPagePath(hash, page) { return path.join(this.dataDir, 'renders', hash, `${page}.png`) }
+  /** @param {string} hash */
+  renderMetaPath(hash) { return path.join(this.dataDir, 'renders', hash, 'meta.json') }
+
+  async init() {
+    await fs.mkdir(path.join(this.dataDir, 'decks'), { recursive: true })
+    await fs.mkdir(path.join(this.dataDir, 'blobs'), { recursive: true })
+    await fs.mkdir(path.join(this.dataDir, 'renders'), { recursive: true })
+    const dirs = await fs.readdir(path.join(this.dataDir, 'decks'), { withFileTypes: true })
+    for (const entry of dirs) {
+      if (!entry.isDirectory() || !/^[A-Za-z0-9_-]+$/.test(entry.name)) continue
+      const statePath = path.join(this.dataDir, 'decks', entry.name, 'state.json')
+      try {
+        const state = JSON.parse(await fs.readFile(statePath, 'utf8'))
+        this.decks.set(state.deck.id, state)
+      } catch { /* ignore unreadable orphan */ }
+    }
+    for (const state of this.decks.values()) {
+      if (state.activeRoundId) {
+        const round = state.rounds.find((r) => r.id === state.activeRoundId)
+        if (round) {
+          const reason = 'DSH 重启导致本轮改稿中断，未发布任何半成品版本'
+          this.failRound(state, round, 'INTERRUPTED', reason)
+          state.deck.updatedAt = this.clock()
+          state.revision = (state.revision || 0) + 1
+          await this.saveState(state)
+          await this.removeWorkspace(state.deck.id, round.id)
+        } else {
+          state.activeRoundId = null
+          await this.saveState(state)
+        }
+      }
+    }
+  }
+
+  /** @param {string} deckId @param {() => Promise<any>} fn */
+  async lockDeck(deckId, fn) {
+    assertSafeId(deckId)
+    const previous = this.queues.get(deckId) || Promise.resolve()
+    const run = previous.catch(() => {}).then(fn)
+    const guard = run.catch(() => {})
+    this.queues.set(deckId, guard)
+    return run
+  }
+
+  /** @param {any} state */
+  async saveState(state) {
+    const dir = this.deckDir(state.deck.id)
+    await fs.mkdir(dir, { recursive: true })
+    await this.atomicWrite(path.join(dir, 'state.json'), Buffer.from(JSON.stringify(state, null, 2), 'utf8'))
+  }
+
+  /** @param {string} file @param {Uint8Array | Buffer | string} data */
+  async atomicWrite(file, data) {
+    const tmp = `${file}.tmp-${crypto.randomUUID()}`
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(tmp, data)
+    await fs.rename(tmp, file)
+  }
+
+  /** @param {string} deckId @param {string} roundId */
+  async removeWorkspace(deckId, roundId) {
+    try { await fs.rm(this.workspaceDir(deckId, roundId), { recursive: true, force: true }) } catch { /* best effort */ }
+  }
+
+  /** @param {Uint8Array | Buffer} bytes */
+  async putBlob(bytes) {
+    const buf = Buffer.from(bytes)
+    const hash = sha256(buf)
+    const file = this.blobPath(hash)
+    if (!existsSync(file)) await this.atomicWrite(file, buf)
+    return hash
+  }
+
+  /** @param {string} hash */
+  async getBlob(hash) {
+    try { return await fs.readFile(this.blobPath(hash)) }
+    catch { throw new WorkbenchError('VERSION_BYTES_MISSING', '工作副本字节缺失') }
+  }
+
+  /** @param {string} hash */
+  renderMeta(hash) {
+    const file = this.renderMetaPath(hash)
+    if (!existsSync(file)) return null
+    try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null }
+  }
+
+  /**
+   * @param {Uint8Array | Buffer} bytes
+   * @param {string} hash
+   * @param {number} expectedPages
+   */
+  async ensureRendered(bytes, hash, expectedPages) {
+    const existing = this.renderMeta(hash)
+    if (existing && existing.pages?.length === expectedPages) {
+      let complete = true
+      for (let i = 0; i < expectedPages; i++) if (!existsSync(this.renderPagePath(hash, i))) { complete = false; break }
+      if (complete) return existing
+    }
+    let rendered
+    try { rendered = await this.renderer.render(Buffer.from(bytes), { hash }) }
+    catch (error) { throw new WorkbenchError('RENDER_FAILED', `无法渲染 PPTX 预览：${error instanceof Error ? error.message : String(error)}`) }
+    if (!rendered || !Array.isArray(rendered.pages) || rendered.pages.length === 0) throw new WorkbenchError('RENDER_FAILED', '渲染器没有返回任何页面')
+    if (rendered.pages.length !== expectedPages) throw new WorkbenchError('RENDER_FAILED', `渲染页数 ${rendered.pages.length} 与幻灯片页数 ${expectedPages} 不一致`)
+    const dir = path.join(this.dataDir, 'renders', hash)
+    await fs.mkdir(dir, { recursive: true })
+    const metaPages = []
+    for (let i = 0; i < rendered.pages.length; i++) {
+      const page = rendered.pages[i]
+      const png = Buffer.from(page.png)
+      if (png.length < 8 || png[0] !== 0x89 || png[1] !== 0x50) throw new WorkbenchError('RENDER_FAILED', `第 ${i + 1} 页渲染结果不是 PNG`)
+      let width = Number(page.width) || 0, height = Number(page.height) || 0
+      if (!width || !height) {
+        try { const info = decodePng(png); width = info.width; height = info.height }
+        catch { throw new WorkbenchError('RENDER_FAILED', `第 ${i + 1} 页渲染结果无法解析为 PNG`) }
+      }
+      await this.atomicWrite(this.renderPagePath(hash, i), png)
+      metaPages.push({ index: i, width, height, bytes: png.length })
+    }
+    const meta = { hash, pages: metaPages }
+    await this.atomicWrite(this.renderMetaPath(hash), Buffer.from(JSON.stringify(meta), 'utf8'))
+    return meta
+  }
+
+  /** @param {string} deckId @param {string} versionId @param {number} pageIndex */
+  async getPagePng(deckId, versionId, pageIndex) {
+    await this.ready
+    const state = this.decks.get(deckId)
+    if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+    const version = state.versions.find((v) => v.id === versionId)
+    if (!version) throw new WorkbenchError('NOT_FOUND', '版本不存在')
+    if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= version.pageCount) throw new WorkbenchError('NOT_FOUND', '页面不存在')
+    try { return await fs.readFile(this.renderPagePath(version.hash, pageIndex)) }
+    catch { throw new WorkbenchError('RENDER_MISSING', '该页预览尚未生成') }
+  }
+
+  listIcons() {
+    return this.iconLibrary.map(({ id, name, keywords }) => ({ id, name, keywords: keywords || [], url: `/__ppt-workbench/api/icons/${encodeURIComponent(id)}` }))
+  }
+
+  /** @param {string} iconId */
+  iconBytes(iconId) {
+    const icon = this.iconLibrary.find((i) => i.id === iconId)
+    if (!icon) throw new WorkbenchError('NOT_FOUND', '图标不存在')
+    return Buffer.from(icon.bytes)
+  }
+
+  /** @param {any} state */
+  view(state) {
+    const deck = state.deck
+    const current = state.versions.find((v) => v.id === deck.currentVersionId)
+    const viewMaterials = (ann) => (ann.materials || []).map((ref) => {
+      const meta = state.materials[ref.materialId]
+      if (!meta) return null
+      return { materialId: meta.id, role: ref.role, roleLabel: MATERIAL_ROLE_LABELS[ref.role] || ref.role, name: meta.name, mime: meta.mime, size: meta.size, url: `/__ppt-workbench/api/decks/${state.deck.id}/materials/${meta.id}/content` }
+    }).filter(Boolean)
+    const annotations = state.annotations.map((a) => {
+      const c = completeness(a)
+      return {
+        ...structuredClone(a),
+        materials: viewMaterials(a),
+        missing: c.missing,
+        complete: c.complete,
+        submittable: c.complete && a.status !== 'submitted',
+      }
+    })
+    const activeRound = state.activeRoundId ? state.rounds.find((r) => r.id === state.activeRoundId) : null
+    const roundView = (r) => {
+      if (!r) return null
+      const snapById = new Map((r.snapshots || []).map((s) => [s.id, s]))
+      const items = Object.entries(r.items || {}).map(([annotationId, item]) => {
+        const snap = snapById.get(annotationId)
+        return { annotationId, number: snap?.number ?? null, pageIndex: snap?.pageIndex ?? null, state: item.state, reason: item.reason || null, updatedAt: item.updatedAt || null }
+      })
+      const doneCount = items.filter((i) => i.state === 'done').length
+      const notDoneCount = items.filter((i) => i.state === 'not_done').length
+      const reportedCount = items.filter((i) => i.state === 'done' || i.state === 'not_done').length
+      const started = items.filter((i) => i.state === 'started').sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      return {
+        id: r.id, number: r.number, status: r.status, sessionId: r.sessionId,
+        baseVersionId: r.baseVersionId, baseVersionNumber: r.baseVersionNumber,
+        promptMessageId: r.promptMessageId || null,
+        createdAt: r.createdAt, startedAt: r.startedAt || null, endedAt: r.endedAt || null,
+        code: r.code || null, failReason: r.failReason || null,
+        items, total: items.length, doneCount, notDoneCount, reportedCount,
+        currentAnnotationNumber: started[0]?.number ?? null,
+        archived: r.archived || [],
+      }
+    }
+    const deliveredCurrent = Boolean(current && (state.deck.deliveredVersionIds || []).includes(current.id))
+    const cleanupInfo = {
+      activeRound: Boolean(activeRound),
+      delivered: deliveredCurrent,
+      unfinishedCount: state.annotations.filter((a) => a.status === 'unfinished').length,
+      draftCount: state.annotations.length,
+      incompleteCount: annotations.filter((a) => !a.complete).length,
+    }
+    const rounds = state.rounds.map((r) => {
+      const rv = roundView(r)
+      return rv
+    })
+    return {
+      id: state.deck.id,
+      name: state.deck.name,
+      createdAt: state.deck.createdAt,
+      updatedAt: state.deck.updatedAt,
+      revision: state.revision || 0,
+      originalPath: state.deck.originalPath || null,
+      canWriteBack: Boolean(state.deck.originalPath),
+      deliveredCurrent,
+      suggestedExportName: current ? `${stemOf(state.deck.name)}-框哪改哪-v${current.number}.pptx` : '',
+      currentVersionId: deck.currentVersionId,
+      currentVersion: current ? structuredClone(current) : null,
+      versions: [...state.versions].sort((a, b) => a.number - b.number).map((v) => structuredClone(v)),
+      annotations,
+      materials: Object.values(state.materials).map((m) => ({ ...m })),
+      activeRound: roundView(activeRound),
+      rounds,
+      lastRound: rounds.length ? rounds[rounds.length - 1] : null,
+      canUndo: Boolean(this.stacks.get(deck.id)?.undo.length),
+      canRedo: Boolean(this.stacks.get(deck.id)?.redo.length),
+      cleanupInfo,
+    }
+  }
+
+  /** @param {string} deckId */
+  async getDeck(deckId) {
+    await this.ready
+    const state = this.decks.get(deckId)
+    if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+    return this.view(state)
+  }
+
+  async listDecks() {
+    await this.ready
+    return [...this.decks.values()].sort((a, b) => b.deck.updatedAt - a.deck.updatedAt).map((state) => ({ ...this.view(state) }))
+  }
+
+  /** @param {any} state */
+  pushUndo(state) {
+    let stack = this.stacks.get(state.deck.id)
+    if (!stack) { stack = { undo: [], redo: [] }; this.stacks.set(state.deck.id, stack) }
+    stack.undo.push(structuredClone(state.annotations))
+    if (stack.undo.length > 100) stack.undo.shift()
+    stack.redo = []
+  }
+
+  /** @param {any} state */
+  touch(state) {
+    state.deck.updatedAt = this.clock()
+    state.revision = (state.revision || 0) + 1
+  }
+
+  /**
+   * @param {{ fileName: string, bytes: Uint8Array | Buffer, originalPath?: string | null }} input
+   */
+  async importDeck({ fileName, bytes, originalPath }) {
+    await this.ready
+    if (typeof fileName !== 'string' || !/\.pptx$/i.test(fileName)) {
+      throw new WorkbenchError('UNSUPPORTED_FILE', '只支持 .pptx 文件，其他类型不支持也不做静默转换')
+    }
+    const buf = Buffer.from(bytes)
+    const info = inspectPptx(buf)
+    const hash = await this.putBlob(buf)
+    const meta = await this.ensureRendered(buf, hash, info.slideCount)
+    const deckId = `d_${this.idGen().replace(/[^A-Za-z0-9_-]/g, '')}`
+    const now = this.clock()
+    const pageInfo = { slideSize: info.slideSize, pages: info.pages.map((p) => ({ index: p.index, pictures: p.pictures, native: p.native })) }
+    const state = {
+      schemaVersion: 1,
+      revision: 1,
+      deck: {
+        id: deckId, name: fileName, originalPath: originalPath || null,
+        originalFingerprint: { hash, size: buf.length },
+        createdAt: now, updatedAt: now, currentVersionId: 'v0',
+        deliveredVersionIds: [], activeRoundId: null,
+      },
+      counters: { round: 0, material: 0, annotation: 0 },
+      versions: [{
+        id: 'v0', number: 0, parentVersionId: null, sourceRoundId: null, createdAt: now,
+        hash, byteLength: buf.length, pageCount: info.slideCount,
+        width: meta.pages[0].width, height: meta.pages[0].height, pageInfo,
+      }],
+      annotations: [],
+      materials: {},
+      rounds: [],
+      activeRoundId: null,
+    }
+    this.decks.set(deckId, state)
+    await this.saveState(state)
+    return this.view(state)
+  }
+
+  /** @param {string} deckId @param {{ name: string, bytes: Uint8Array | Buffer }} input */
+  async addMaterial(deckId, { name, bytes }) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      const buf = Buffer.from(bytes)
+      const mime = detectImageMime(buf)
+      if (!mime) throw new WorkbenchError('UNSUPPORTED_IMAGE', '只支持 PNG、JPEG、GIF、BMP 位图素材，其他格式不支持')
+      const hash = await this.putBlob(buf)
+      const id = `m${++state.counters.material}`
+      const meta = { id, name: safeFileName(name || `素材.${mime.split('/')[1]}`), mime, size: buf.length, hash, createdAt: this.clock(), builtinIconId: null }
+      state.materials[id] = meta
+      this.touch(state)
+      await this.saveState(state)
+      return { ...meta, url: `/__ppt-workbench/api/decks/${deckId}/materials/${id}/content` }
+    })
+  }
+
+  /** @param {string} deckId @param {string} iconId */
+  async addIconMaterial(deckId, iconId) {
+    await this.ready
+    const icon = this.iconLibrary.find((i) => i.id === iconId)
+    if (!icon) throw new WorkbenchError('NOT_FOUND', '图标不存在')
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      const buf = Buffer.from(icon.bytes)
+      const hash = await this.putBlob(buf)
+      const id = `m${++state.counters.material}`
+      const meta = { id, name: `${icon.name}.png`, mime: 'image/png', size: buf.length, hash, createdAt: this.clock(), builtinIconId: icon.id }
+      state.materials[id] = meta
+      this.touch(state)
+      await this.saveState(state)
+      return { ...meta, url: `/__ppt-workbench/api/decks/${deckId}/materials/${id}/content` }
+    })
+  }
+
+  /** @param {string} deckId @param {string} materialId */
+  async getMaterialBytes(deckId, materialId) {
+    await this.ready
+    const state = this.decks.get(deckId)
+    if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+    const meta = state.materials[materialId]
+    if (!meta) throw new WorkbenchError('NOT_FOUND', '素材不存在')
+    return { meta, bytes: await this.getBlob(meta.hash) }
+  }
+
+  /**
+   * @param {string} deckId
+   * @param {any} input
+   */
+  async saveAnnotation(deckId, input) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_LOCKED', '改稿进行中，画布已锁定，不能新增或改动标注')
+      const now = this.clock()
+      const existingIndex = input.id ? state.annotations.findIndex((a) => a.id === input.id) : -1
+      if (input.id && existingIndex < 0) throw new WorkbenchError('NOT_FOUND', '标注不存在')
+      const existing = existingIndex >= 0 ? state.annotations[existingIndex] : null
+      const current = state.versions.find((v) => v.id === state.deck.currentVersionId)
+      const merged = {
+        ...(existing || {}),
+        ...('pageIndex' in input ? { pageIndex: input.pageIndex } : {}),
+        ...('tool' in input ? { tool: input.tool } : {}),
+        ...('geometry' in input ? { geometry: input.geometry } : {}),
+        ...('style' in input ? { style: input.style } : {}),
+        ...('intent' in input ? { intent: input.intent } : {}),
+        ...('addType' in input ? { addType: input.addType } : {}),
+        ...('shapeType' in input ? { shapeType: input.shapeType } : {}),
+        ...('text' in input ? { text: input.text } : {}),
+        ...('materials' in input ? { materials: input.materials } : {}),
+        ...('targetPictureId' in input ? { targetPictureId: input.targetPictureId } : {}),
+      }
+      if (!Number.isInteger(merged.pageIndex) || merged.pageIndex < 0 || merged.pageIndex >= current.pageCount) throw new WorkbenchError('INVALID_PAGE', '标注页码超出范围')
+      if (!TOOLS.includes(merged.tool)) throw new WorkbenchError('INVALID_TOOL', '不支持的标注工具')
+      merged.geometry = normalizeGeometry(merged.tool, merged.geometry)
+      if (merged.intent !== null && merged.intent !== undefined && !INTENTS.includes(merged.intent)) throw new WorkbenchError('INVALID_INTENT', '不支持的快捷意图')
+      if (merged.addType !== null && merged.addType !== undefined && !ADD_TYPES.includes(merged.addType)) throw new WorkbenchError('INVALID_ADD_TYPE', '不支持的补元素类型')
+      if (merged.shapeType !== null && merged.shapeType !== undefined && !SHAPES.includes(merged.shapeType)) throw new WorkbenchError('INVALID_SHAPE', '不支持的基本形状')
+      const refs = []
+      if (merged.materials !== undefined) {
+        if (!Array.isArray(merged.materials)) throw new WorkbenchError('INVALID_MATERIAL', '素材列表格式无效')
+        const seen = new Set()
+        for (const ref of merged.materials) {
+          if (!ref || !state.materials[ref.materialId]) throw new WorkbenchError('INVALID_MATERIAL', '引用了不存在的素材')
+          if (!MATERIAL_ROLES.includes(ref.role)) throw new WorkbenchError('INVALID_MATERIAL', '素材用途无效')
+          const key = `${ref.materialId}:${ref.role}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          refs.push({ materialId: ref.materialId, role: ref.role })
+        }
+      }
+      merged.materials = refs
+      merged.text = typeof merged.text === 'string' ? merged.text : ''
+      merged.style = merged.style && typeof merged.style === 'object' ? { color: typeof merged.style.color === 'string' ? merged.style.color : undefined, lineWidth: Number.isFinite(merged.style.lineWidth) ? merged.style.lineWidth : undefined } : {}
+      merged.intent = merged.intent || null
+      merged.addType = merged.addType || null
+      merged.shapeType = merged.shapeType || null
+      merged.targetPictureId = merged.targetPictureId || null
+      this.pushUndo(state)
+      let annotation
+      if (existing) {
+        annotation = { ...existing, ...merged, status: 'draft', reason: null, updatedAt: now }
+        state.annotations[existingIndex] = annotation
+      } else {
+        annotation = {
+          ...merged, id: `a${++state.counters.annotation}`, number: nextNumber(state.annotations),
+          status: 'draft', reason: null, createdAt: now, updatedAt: now,
+        }
+        state.annotations.push(annotation)
+      }
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} deckId @param {string} annotationId */
+  async deleteAnnotation(deckId, annotationId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_LOCKED', '改稿进行中，画布已锁定')
+      const index = state.annotations.findIndex((a) => a.id === annotationId)
+      if (index < 0) throw new WorkbenchError('NOT_FOUND', '标注不存在')
+      this.pushUndo(state)
+      state.annotations.splice(index, 1)
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} deckId @param {number} pageIndex */
+  async clearPage(deckId, pageIndex) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_LOCKED', '改稿进行中，画布已锁定')
+      this.pushUndo(state)
+      state.annotations = state.annotations.filter((a) => a.pageIndex !== pageIndex)
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} deckId */
+  async undoDraft(deckId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_LOCKED', '改稿进行中，画布已锁定')
+      let stack = this.stacks.get(deckId)
+      if (!stack || stack.undo.length === 0) throw new WorkbenchError('NOTHING_TO_UNDO', '没有可撤销的草稿操作')
+      stack.redo.push(structuredClone(state.annotations))
+      state.annotations = stack.undo.pop()
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} deckId */
+  async redoDraft(deckId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_LOCKED', '改稿进行中，画布已锁定')
+      let stack = this.stacks.get(deckId)
+      if (!stack || stack.redo.length === 0) throw new WorkbenchError('NOTHING_TO_REDO', '没有可重做的草稿操作')
+      stack.undo.push(structuredClone(state.annotations))
+      state.annotations = stack.redo.pop()
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {any} state @param {any} round */
+  patchPromptText(state, round) {
+    return `你是当前会话的 AI，请完成「框哪改哪」PPT 工作台提交的改稿任务 ${round.id}（稿件：${state.deck.name}，基础版本：v${round.baseVersionNumber}，共 ${round.annotationIds.length} 条标注）。请先调用 ppt_workbench_read_task 读取任务清单（roundId: ${round.id}），按清单中的规则修改隔离副本，把候选 PPTX 写到清单指定的 candidatePath；用 ppt_workbench_report_progress 逐条上报进度，最后调用 ppt_workbench_submit_result 交回每条标注 done/not_done 及原因。不得修改原文件或基础版本。`
+  }
+
+  /** @param {string} deckId @param {string} sessionId */
+  async submitRound(deckId, sessionId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '本轮改稿尚未结束，不能再次提交')
+      if (!sessionId || typeof sessionId !== 'string') throw new WorkbenchError('NO_SESSION', '没有可用的当前会话')
+      if (!this.bridge) throw new WorkbenchError('SESSION_BRIDGE_UNAVAILABLE', '当前会话通道不可用')
+      const submittable = state.annotations.filter((a) => a.status !== 'submitted' && completeness(a).complete)
+      if (submittable.length === 0) throw new WorkbenchError('NO_SUBMITTABLE_ANNOTATIONS', '没有可提交的标注，请先补全至少一条标注')
+      const base = state.versions.find((v) => v.id === state.deck.currentVersionId)
+      if (!base) throw new WorkbenchError('VERSION_BYTES_MISSING', '当前版本缺失')
+      const baseBytes = await this.getBlob(base.hash)
+      const now = this.clock()
+      const number = ++state.counters.round
+      const roundId = `r${number}`
+      const snapshots = submittable.map((a) => structuredClone(a))
+      /** @type {any} */
+      const round = {
+        id: roundId, number, sessionId, baseVersionId: base.id, baseVersionNumber: base.number,
+        status: 'queued', createdAt: now, startedAt: null, endedAt: null,
+        annotationIds: snapshots.map((s) => s.id), snapshots,
+        items: Object.fromEntries(snapshots.map((s) => [s.id, { state: 'pending', reason: null, updatedAt: now }])),
+        promptMessageId: `pwb-${deckId}-${roundId}`, code: null, failReason: null, archived: [], outcomes: {},
+      }
+      for (const a of state.annotations) if (round.annotationIds.includes(a.id)) a.status = 'submitted'
+      state.rounds.push(round)
+      state.activeRoundId = roundId
+      this.stacks.delete(deckId)
+      try {
+        await this.prepareWorkspace(state, round, base, baseBytes, snapshots)
+      } catch (error) {
+        state.activeRoundId = null
+        state.rounds = state.rounds.filter((r) => r.id !== roundId)
+        for (const a of state.annotations) if (round.annotationIds.includes(a.id)) a.status = 'draft'
+        throw error
+      }
+      this.touch(state)
+      await this.saveState(state)
+      try {
+        const promptResult = await this.bridge.sendPrompt(sessionId, { id: round.promptMessageId, text: this.patchPromptText(state, round) })
+        if (promptResult?.started) {
+          round.status = 'running'
+          round.startedAt = this.clock()
+          this.touch(state)
+          await this.saveState(state)
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.failRound(state, round, 'PROMPT_FAILED', `无法把本轮任务送入当前会话：${message}`)
+        this.touch(state)
+        await this.saveState(state)
+        await this.removeWorkspace(deckId, roundId)
+        throw new WorkbenchError('PROMPT_FAILED', `无法把本轮任务送入当前会话：${message}`, { roundId })
+      }
+      return this.view(state)
+    })
+  }
+
+  /**
+   * @param {any} state @param {any} round @param {any} base @param {Buffer} baseBytes @param {any[]} snapshots
+   */
+  async prepareWorkspace(state, round, base, baseBytes, snapshots) {
+    const dir = this.workspaceDir(state.deck.id, round.id)
+    const inputDir = path.join(dir, 'input'), outputDir = path.join(dir, 'output')
+    const materialsDir = path.join(dir, 'materials'), annotationsDir = path.join(dir, 'annotations')
+    await fs.mkdir(inputDir, { recursive: true }); await fs.mkdir(outputDir, { recursive: true })
+    await fs.mkdir(materialsDir, { recursive: true }); await fs.mkdir(annotationsDir, { recursive: true })
+    await fs.writeFile(path.join(inputDir, 'base.pptx'), baseBytes)
+    const candidatePath = path.join(outputDir, 'candidate.pptx')
+    const meta = this.renderMeta(base.hash)
+    /** @type {Map<string,string>} */
+    const materialPaths = new Map()
+    for (const snap of snapshots) {
+      for (const ref of snap.materials || []) {
+        if (materialPaths.has(ref.materialId)) continue
+        const material = state.materials[ref.materialId]
+        if (!material) throw new WorkbenchError('INVALID_MATERIAL', `素材 ${ref.materialId} 不存在`)
+        const dest = path.join(materialsDir, `${material.id}-${safeFileName(material.name)}`)
+        await fs.writeFile(dest, await this.getBlob(material.hash))
+        materialPaths.set(material.id, dest)
+      }
+    }
+    const pages = new Map()
+    for (const snap of snapshots) if (!pages.has(snap.pageIndex)) pages.set(snap.pageIndex, [])
+    for (const snap of snapshots) {
+      const list = pages.get(snap.pageIndex)
+      if (list) list.push(snap)
+    }
+    const manifestPages = []
+    for (const [pageIndex, anns] of [...pages.entries()].sort((a, b) => a[0] - b[0])) {
+      const cleanBytes = await fs.readFile(this.renderPagePath(base.hash, pageIndex))
+      const cleanPath = path.join(annotationsDir, `clean-${pageIndex + 1}.png`)
+      const markedPath = path.join(annotationsDir, `marked-${pageIndex + 1}.png`)
+      await fs.writeFile(cleanPath, cleanBytes)
+      await fs.writeFile(markedPath, renderAnnotatedPng(cleanBytes, anns))
+      manifestPages.push({ pageIndex, pageNumber: pageIndex + 1, cleanImage: cleanPath, markedImage: markedPath })
+    }
+    const pagePics = (pageIndex) => base.pageInfo?.pages?.[pageIndex]?.pictures || []
+    const annotations = snapshots.map((snap) => {
+      const bounds = geometryBounds(snap.geometry)
+      const dims = meta?.pages?.[snap.pageIndex]
+      const pictures = pagePics(snap.pageIndex)
+      const intersecting = pictures.filter((pic) => !(pic.x + pic.w < bounds.x || bounds.x + bounds.w < pic.x || pic.y + pic.h < bounds.y || bounds.y + bounds.h < pic.y))
+      const targetPictures = snap.targetPictureId ? pictures.filter((p) => p.id === snap.targetPictureId) : intersecting
+      return {
+        id: snap.id, number: snap.number, pageIndex: snap.pageIndex, pageNumber: snap.pageIndex + 1,
+        tool: snap.tool, toolLabel: TOOL_LABELS[snap.tool] || snap.tool, geometry: snap.geometry, bounds,
+        pixelRegion: dims ? { x: Math.round(bounds.x * dims.width), y: Math.round(bounds.y * dims.height), w: Math.round(bounds.w * dims.width), h: Math.round(bounds.h * dims.height) } : null,
+        intent: snap.intent || null, intentLabel: snap.intent ? INTENT_LABELS[snap.intent] || snap.intent : null,
+        addType: snap.addType || null, shapeType: snap.shapeType || null, text: snap.text || '',
+        materials: (snap.materials || []).map((ref) => {
+          const m = state.materials[ref.materialId]
+          return m ? { materialId: m.id, role: ref.role, roleLabel: MATERIAL_ROLE_LABELS[ref.role] || ref.role, name: m.name, mime: m.mime, path: materialPaths.get(m.id) } : { materialId: ref.materialId, role: ref.role }
+        }),
+        targetPictureId: snap.targetPictureId || null,
+        targetPictures,
+        picturesOnPage: pictures,
+      }
+    })
+    const manifest = {
+      roundId: round.id, deckId: state.deck.id, deckName: state.deck.name,
+      baseVersionId: base.id, baseVersionNumber: base.number,
+      pageCount: base.pageCount, slideSize: base.pageInfo?.slideSize || null,
+      candidatePath, inputCopyPath: path.join(inputDir, 'base.pptx'),
+      annotations, pages: manifestPages, rules: TASK_RULES,
+    }
+    await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
+  }
+
+  /** @param {string} sessionId @param {string} roundId */
+  async readTask(sessionId, roundId) {
+    await this.ready
+    const state = this.findDeckByRound(roundId)
+    if (!state) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+    return this.lockDeck(state.deck.id, async () => {
+      const current = this.decks.get(state.deck.id)
+      const round = current?.rounds.find((r) => r.id === roundId)
+      if (!current || !round || current.activeRoundId !== roundId) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+      if (round.sessionId !== sessionId) throw new WorkbenchError('WRONG_SESSION', '只能在发起本轮任务的会话中读取任务')
+      if (round.status === 'queued') {
+        round.status = 'running'; round.startedAt = this.clock()
+        this.touch(current); await this.saveState(current)
+      }
+      try { return JSON.parse(await fs.readFile(path.join(this.workspaceDir(current.deck.id, roundId), 'manifest.json'), 'utf8')) }
+      catch { throw new WorkbenchError('ROUND_NOT_ACTIVE', '任务清单已不存在') }
+    })
+  }
+
+  /** @param {string} roundId */
+  findDeckByRound(roundId) {
+    for (const state of this.decks.values()) {
+      if (state.rounds.some((r) => r.id === roundId)) return state
+    }
+    return null
+  }
+
+  /** @param {string} sessionId @param {string} roundId @param {string} annotationId @param {string} state @param {string} [reason] */
+  async reportProgress(sessionId, roundId, annotationId, state, reason) {
+    await this.ready
+    const found = this.findDeckByRound(roundId)
+    if (!found) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+    return this.lockDeck(found.deck.id, async () => {
+      const current = this.decks.get(found.deck.id)
+      const round = current?.rounds.find((r) => r.id === roundId)
+      if (!current || !round || current.activeRoundId !== roundId) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+      if (round.sessionId !== sessionId) throw new WorkbenchError('WRONG_SESSION', '只能在发起本轮任务的会话中上报进度')
+      if (!round.annotationIds.includes(annotationId)) throw new WorkbenchError('INVALID_ANNOTATION', '该标注不属于本轮')
+      if (!['started', 'done', 'not_done'].includes(state)) throw new WorkbenchError('INVALID_PROGRESS', '进度状态无效')
+      const cleanReason = typeof reason === 'string' ? reason.trim() : ''
+      if (state === 'not_done' && !cleanReason) throw new WorkbenchError('INVALID_PROGRESS', '未完成必须给出原因')
+      round.items[annotationId] = { state, reason: state === 'not_done' ? cleanReason : null, updatedAt: this.clock() }
+      if (round.status === 'queued') { round.status = 'running'; round.startedAt = this.clock() }
+      this.touch(current)
+      await this.saveState(current)
+      return { ok: true }
+    })
+  }
+
+  /** @param {string} sessionId @param {string} roundId @param {Array<{annotationId:string,outcome:'done'|'not_done',reason?:string}>} outcomes @param {string} [candidatePath] */
+  async submitRoundResult(sessionId, roundId, outcomes, candidatePath) {
+    await this.ready
+    const found = this.findDeckByRound(roundId)
+    if (!found) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+    const result = await this.lockDeck(found.deck.id, async () => {
+      const state = this.decks.get(found.deck.id)
+      const round = state?.rounds.find((r) => r.id === roundId)
+      if (!state || !round || state.activeRoundId !== roundId) throw new WorkbenchError('ROUND_NOT_ACTIVE', '本轮任务不存在或已结束')
+      if (round.sessionId !== sessionId) throw new WorkbenchError('WRONG_SESSION', '只能在发起本轮任务的会话中交回结果')
+      const fail = async (code, reason, itemReasons) => {
+        this.failRound(state, round, code, reason, itemReasons)
+        this.touch(state); await this.saveState(state)
+        await this.removeWorkspace(state.deck.id, round.id)
+        throw new WorkbenchError(code, reason, { roundId })
+      }
+      const invalid = this.validateOutcomes(round, outcomes)
+      if (invalid) return fail('INVALID_RESULT', invalid)
+      const expected = path.resolve(this.workspaceDir(state.deck.id, round.id), 'output', 'candidate.pptx')
+      if (candidatePath !== undefined && path.resolve(String(candidatePath)) !== expected) return fail('INVALID_RESULT', '候选文件必须位于任务清单指定的输出位置')
+      let candidateBytes
+      try { candidateBytes = await fs.readFile(expected) }
+      catch { return fail('INVALID_RESULT', '没有找到候选 PPTX，请写入指定输出位置后再交回结果') }
+      const base = state.versions.find((v) => v.id === round.baseVersionId)
+      if (!base) return fail('INTERNAL_ERROR', '基础版本缺失')
+      const baseBytes = await this.getBlob(base.hash)
+      const snapshots = round.snapshots
+      const annotatedPages = [...new Set(snapshots.map((s) => s.pageIndex))]
+      const rawDonePages = [...new Set(outcomes.filter((o) => o.outcome === 'done').map((o) => snapshots.find((s) => s.id === o.annotationId)?.pageIndex).filter((n) => Number.isInteger(n)))]
+      let verdict
+      try { verdict = validateCandidate({ baseBytes, candidateBytes, annotatedPages, donePages: rawDonePages }) }
+      catch (error) { return fail('VALIDATION_FAILED', error instanceof Error ? error.message : String(error)) }
+      if (!verdict.ok) {
+        const itemReasons = {}
+        for (const o of outcomes) {
+          if (o.outcome === 'done' && verdict.code === 'NO_USABLE_CHANGE') itemReasons[o.annotationId] = '候选没有对应改动'
+          else if (o.outcome === 'not_done') itemReasons[o.annotationId] = o.reason.trim()
+        }
+        return fail(verdict.code || 'VALIDATION_FAILED', verdict.reason || '候选校验失败', itemReasons)
+      }
+      const changed = new Set(verdict.changedPages)
+      const finalOutcomes = new Map()
+      for (const o of outcomes) {
+        const snap = snapshots.find((s) => s.id === o.annotationId)
+        if (o.outcome === 'done' && !changed.has(snap.pageIndex)) finalOutcomes.set(o.annotationId, { outcome: 'not_done', reason: '候选没有对应改动' })
+        else if (o.outcome === 'not_done') finalOutcomes.set(o.annotationId, { outcome: 'not_done', reason: o.reason.trim() })
+        else finalOutcomes.set(o.annotationId, { outcome: 'done', reason: null })
+      }
+      if (![...finalOutcomes.values()].some((o) => o.outcome === 'done')) {
+        const itemReasons = Object.fromEntries([...finalOutcomes.entries()].map(([id, o]) => [id, o.reason || '候选没有对应改动']))
+        return fail('NO_USABLE_CHANGE', '没有任何声称完成的标注对应到实际改动', itemReasons)
+      }
+      const candidateBuf = Buffer.from(candidateBytes)
+      const candidateHash = sha256(candidateBuf)
+      const pageCount = verdict.pageInfo.slideCount
+      let newMeta
+      try {
+        newMeta = await this.ensureRendered(candidateBuf, candidateHash, pageCount)
+        await this.putBlob(candidateBuf)
+      } catch (error) {
+        return fail(error instanceof WorkbenchError ? error.code : 'RENDER_FAILED', error instanceof Error ? error.message : String(error))
+      }
+      const now = this.clock()
+      const maxNumber = Math.max(...state.versions.map((v) => v.number))
+      const versionNumber = maxNumber + 1
+      const newVersion = {
+        id: `v${versionNumber}`, number: versionNumber, parentVersionId: round.baseVersionId, sourceRoundId: round.id,
+        createdAt: now, hash: candidateHash, byteLength: candidateBuf.length, pageCount,
+        width: newMeta.pages[0].width, height: newMeta.pages[0].height,
+        pageInfo: { slideSize: verdict.pageInfo.slideSize, pages: verdict.pageInfo.pages.map((p) => ({ index: p.index, pictures: p.pictures, native: p.native })) },
+      }
+      state.versions.push(newVersion)
+      state.deck.currentVersionId = newVersion.id
+      const doneSnapshots = []
+      for (const snap of snapshots) {
+        const outcome = finalOutcomes.get(snap.id)
+        const idx = state.annotations.findIndex((a) => a.id === snap.id)
+        if (outcome.outcome === 'done') {
+          doneSnapshots.push({ ...structuredClone(snap), archivedAt: now })
+          if (idx >= 0) state.annotations.splice(idx, 1)
+          round.items[snap.id] = { state: 'done', reason: null, updatedAt: now }
+        } else {
+          const restored = { ...structuredClone(snap), status: 'unfinished', reason: outcome.reason, updatedAt: now }
+          if (idx >= 0) state.annotations[idx] = restored
+          round.items[snap.id] = { state: 'not_done', reason: outcome.reason, updatedAt: now }
+        }
+      }
+      round.status = 'succeeded'; round.endedAt = now; round.code = null; round.failReason = null
+      round.archived = doneSnapshots
+      round.outcomes = Object.fromEntries([...finalOutcomes.entries()].map(([id, o]) => [id, { ...o }]))
+      state.activeRoundId = null
+      this.touch(state)
+      await this.saveState(state)
+      await this.removeWorkspace(state.deck.id, round.id)
+      return { ok: true, versionId: newVersion.id, deck: this.view(state) }
+    })
+    return result
+  }
+
+  /** @param {any} round @param {any} outcomes */
+  validateOutcomes(round, outcomes) {
+    if (!Array.isArray(outcomes)) return 'outcomes 必须是数组，逐条包含本轮每条标注的结果'
+    if (outcomes.length !== round.annotationIds.length) return `需要恰好交回 ${round.annotationIds.length} 条结果，实际 ${outcomes.length} 条`
+    const seen = new Set()
+    for (const item of outcomes) {
+      if (!item || typeof item !== 'object') return '结果条目格式无效'
+      if (!round.annotationIds.includes(item.annotationId)) return `结果包含未知标注：${item.annotationId}`
+      if (seen.has(item.annotationId)) return `标注 ${item.annotationId} 重复交回`
+      seen.add(item.annotationId)
+      if (item.outcome !== 'done' && item.outcome !== 'not_done') return `标注 ${item.annotationId} 的结果必须是 done 或 not_done`
+      if (item.outcome === 'not_done' && !(typeof item.reason === 'string' && item.reason.trim())) return `标注 ${item.annotationId} 未完成时必须给出原因`
+    }
+    if (seen.size !== round.annotationIds.length) return '缺少部分标注的结果'
+    return null
+  }
+
+  /** @param {any} state @param {any} round @param {string} code @param {string} reason @param {Record<string,string>} [itemReasons] */
+  failRound(state, round, code, reason, itemReasons) {
+    const now = this.clock()
+    round.status = 'failed'; round.code = code; round.failReason = reason; round.endedAt = now
+    for (const snap of round.snapshots || []) {
+      const idx = state.annotations.findIndex((a) => a.id === snap.id)
+      const restored = structuredClone(snap)
+      restored.reason = itemReasons?.[snap.id] || reason
+      restored.updatedAt = now
+      if (idx >= 0) state.annotations[idx] = restored
+      else state.annotations.push(restored)
+      if (itemReasons?.[snap.id]) round.items[snap.id] = { state: 'not_done', reason: itemReasons[snap.id], updatedAt: now }
+      else if (round.items?.[snap.id]?.state === 'started' || round.items?.[snap.id]?.state === 'pending') {
+        round.items[snap.id] = { ...round.items[snap.id], updatedAt: now }
+      }
+    }
+    state.activeRoundId = null
+  }
+
+  /** @param {string} deckId */
+  async cancelRound(deckId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (!state.activeRoundId) throw new WorkbenchError('NO_ACTIVE_ROUND', '当前没有正在进行的改稿轮次')
+      const round = state.rounds.find((r) => r.id === state.activeRoundId)
+      if (!round) throw new WorkbenchError('NO_ACTIVE_ROUND', '当前没有正在进行的改稿轮次')
+      const wasQueued = round.status === 'queued'
+      round.status = 'cancelled'; round.endedAt = this.clock(); round.code = null; round.failReason = null
+      state.activeRoundId = null
+      for (const snap of round.snapshots || []) {
+        const idx = state.annotations.findIndex((a) => a.id === snap.id)
+        const restored = structuredClone(snap)
+        if (idx >= 0) state.annotations[idx] = restored
+        else state.annotations.push(restored)
+      }
+      this.touch(state)
+      await this.saveState(state)
+      await this.removeWorkspace(deckId, round.id)
+      try {
+        if (wasQueued) {
+          const withdrawn = this.bridge?.withdrawPrompt ? await this.bridge.withdrawPrompt(round.sessionId, round.promptMessageId) : false
+          if (!withdrawn && this.bridge?.cancelTurn) await this.bridge.cancelTurn(round.sessionId, round.promptMessageId)
+        } else if (this.bridge?.cancelTurn) {
+          await this.bridge.cancelTurn(round.sessionId, round.promptMessageId)
+        }
+      } catch { /* best effort */ }
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} sessionId @param {any} event */
+  async onSessionEvent(sessionId, event) {
+    await this.ready
+    if (!event || typeof event !== 'object') return
+    for (const state of [...this.decks.values()]) {
+      if (!state.activeRoundId) continue
+      const round = state.rounds.find((r) => r.id === state.activeRoundId)
+      if (!round || round.sessionId !== sessionId) continue
+      if (event.type === 'user/message' && event.data?.id && event.data.id === round.promptMessageId && round.status === 'queued') {
+        await this.lockDeck(state.deck.id, async () => {
+          const current = this.decks.get(state.deck.id)
+          const r = current?.rounds.find((x) => x.id === round.id)
+          if (!current || !r || current.activeRoundId !== r.id || r.status !== 'queued') return
+          r.status = 'running'; r.startedAt = this.clock()
+          this.touch(current); await this.saveState(current)
+        })
+      } else if (event.type === 'turn/end' && round.status === 'running') {
+        await this.lockDeck(state.deck.id, async () => {
+          const current = this.decks.get(state.deck.id)
+          const r = current?.rounds.find((x) => x.id === round.id)
+          if (!current || !r || current.activeRoundId !== r.id || r.status !== 'running') return
+          this.failRound(current, r, 'TURN_ENDED', '当前会话回合结束，但 AI 没有交回有效改稿结果')
+          this.touch(current); await this.saveState(current)
+          await this.removeWorkspace(current.deck.id, r.id)
+        })
+      }
+    }
+  }
+
+  /** @param {string} sessionId */
+  async onSessionDisposed(sessionId) {
+    await this.ready
+    for (const state of [...this.decks.values()]) {
+      if (!state.activeRoundId) continue
+      const round = state.rounds.find((r) => r.id === state.activeRoundId)
+      if (!round || round.sessionId !== sessionId || !['queued', 'running'].includes(round.status)) continue
+      await this.lockDeck(state.deck.id, async () => {
+        const current = this.decks.get(state.deck.id)
+        const r = current?.rounds.find((x) => x.id === round.id)
+        if (!current || !r || current.activeRoundId !== r.id || !['queued', 'running'].includes(r.status)) return
+        this.failRound(current, r, 'SESSION_CLOSED', '当前会话已关闭，本轮改稿失败')
+        this.touch(current); await this.saveState(current)
+        await this.removeWorkspace(current.deck.id, r.id)
+      })
+    }
+  }
+
+  /** @param {string} deckId @param {string} versionId @param {boolean} [confirmClearDrafts] */
+  async rollbackVersion(deckId, versionId, confirmClearDrafts = false) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '改稿进行中，请先等待或取消后再回滚')
+      const version = state.versions.find((v) => v.id === versionId)
+      if (!version) throw new WorkbenchError('NOT_FOUND', '版本不存在')
+      if (state.deck.currentVersionId === versionId) return this.view(state)
+      const drafts = state.annotations.length
+      if (drafts > 0 && !confirmClearDrafts) {
+        throw new WorkbenchError('CONFIRM_CLEAR_DRAFTS', `回滚到 v${version.number} 将清空当前 ${drafts} 条可编辑草稿，请确认`, { draftCount: drafts, versionId })
+      }
+      state.deck.currentVersionId = versionId
+      state.annotations = []
+      this.stacks.delete(deckId)
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
+    })
+  }
+
+  /** @param {string} deckId */
+  async exportCurrent(deckId) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      const version = state.versions.find((v) => v.id === state.deck.currentVersionId)
+      if (!version) throw new WorkbenchError('VERSION_BYTES_MISSING', '当前版本缺失')
+      const bytes = await this.getBlob(version.hash)
+      const delivered = new Set(state.deck.deliveredVersionIds || [])
+      delivered.add(version.id)
+      state.deck.deliveredVersionIds = [...delivered]
+      this.touch(state)
+      await this.saveState(state)
+      return { bytes, name: `${stemOf(state.deck.name)}-框哪改哪-v${version.number}.pptx`, versionId: version.id, deck: this.view(state) }
+    })
+  }
+
+  /** @param {string} deckId @param {{ conflictResolution?: 'abort' | 'overwrite' }} [options] */
+  async writeBack(deckId, options = {}) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '改稿进行中，不能写回原文件')
+      const originalPath = state.deck.originalPath
+      if (!originalPath) return { ok: false, code: 'NO_ORIGINAL_PATH', message: '当前稿件导入时没有提供原文件路径，无法写回；请改用导出' }
+      const current = state.versions.find((v) => v.id === state.deck.currentVersionId)
+      if (!current) throw new WorkbenchError('VERSION_BYTES_MISSING', '当前版本缺失')
+      const currentBytes = await this.getBlob(current.hash)
+      let originalBytes
+      try { originalBytes = await fs.readFile(originalPath) }
+      catch (error) {
+        const code = error?.code === 'ENOENT' ? 'ORIGINAL_MISSING' : 'ORIGINAL_UNREADABLE'
+        return { ok: false, code, message: code === 'ORIGINAL_MISSING' ? '原文件已不存在，无法写回' : '无法读取原文件，请检查权限或关闭占用程序后重试' }
+      }
+      const originalHash = sha256(originalBytes)
+      const expectedHash = state.deck.originalFingerprint?.hash
+      if (originalHash !== expectedHash) {
+        if (options.conflictResolution === 'abort') return { ok: false, code: 'WRITE_BACK_ABORTED', message: '已放弃写回，原文件未改变' }
+        if (options.conflictResolution !== 'overwrite') {
+          return { ok: false, code: 'EXTERNAL_MODIFIED', message: '原文件在拖入后已被外部修改，请选择「用当前版本覆盖并先备份」或「放弃写回」', options: ['overwrite', 'abort'] }
+        }
+      }
+      const originalDir = path.dirname(originalPath)
+      const originalBase = path.basename(originalPath)
+      const ext = path.extname(originalBase)
+      const stem = originalBase.slice(0, originalBase.length - ext.length)
+      const stamp = new Date(this.clock()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+      let backupPath = ''
+      let backupCreated = false
+      for (let attempt = 1; attempt <= 999; attempt++) {
+        const suffix = attempt === 1 ? '' : `-${attempt}`
+        backupPath = path.join(originalDir, `${stem}.备份-${stamp}${suffix}${ext}`)
+        try {
+          await fs.writeFile(backupPath, originalBytes, { flag: 'wx' })
+          backupCreated = true
+          break
+        } catch (error) {
+          if (error?.code !== 'EEXIST') return { ok: false, code: 'BACKUP_FAILED', message: '无法创建原文件备份，未执行写回' }
+        }
+      }
+      if (!backupCreated) return { ok: false, code: 'BACKUP_FAILED', message: '无法创建唯一的原文件备份，未执行写回' }
+      try {
+        const check = await fs.readFile(backupPath)
+        if (sha256(check) !== originalHash) return { ok: false, code: 'BACKUP_FAILED', message: '备份校验失败，未执行写回', backupPath }
+      } catch {
+        return { ok: false, code: 'BACKUP_FAILED', message: '备份校验失败，未执行写回', backupPath }
+      }
+      const tempPath = path.join(originalDir, `.${originalBase}.ppt-workbench-${crypto.randomUUID()}.tmp`)
+      try {
+        await fs.writeFile(tempPath, currentBytes)
+        await this.rename(tempPath, originalPath)
+      } catch (error) {
+        try { await fs.rm(tempPath, { force: true }) } catch { /* ignore */ }
+        const busy = ['EBUSY', 'EPERM', 'EACCES', 'ETXTBSY', 'EISDIR'].includes(error?.code)
+        return {
+          ok: false,
+          code: busy ? 'ORIGINAL_BUSY' : 'WRITE_FAILED',
+          message: busy ? '原文件可能正被 PowerPoint/WPS 占用，请关闭后重试；原文件未被破坏' : `写回失败：${error instanceof Error ? error.message : String(error)}`,
+          backupPath,
+        }
+      }
+      state.deck.originalFingerprint = { hash: sha256(currentBytes), size: currentBytes.length }
+      const delivered = new Set(state.deck.deliveredVersionIds || [])
+      delivered.add(current.id)
+      state.deck.deliveredVersionIds = [...delivered]
+      this.touch(state)
+      await this.saveState(state)
+      return { ok: true, backupPath, versionId: current.id, deck: this.view(state) }
+    })
+  }
+
+  /** @param {string} deckId */
+  async getCleanupInfo(deckId) {
+    await this.ready
+    const state = this.decks.get(deckId)
+    if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+    return this.view(state).cleanupInfo
+  }
+
+  /** @param {string} deckId @param {{ confirm?: boolean, acknowledgeUndelivered?: boolean }} options */
+  async cleanupDeck(deckId, options = {}) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '改稿进行中，请先取消或等待结束，清理会删除内部版本与素材')
+      if (!options.confirm) throw new WorkbenchError('CONFIRM_REQUIRED', '清理需要显式确认')
+      const info = this.view(state).cleanupInfo
+      if (!info.delivered && !options.acknowledgeUndelivered) {
+        throw new WorkbenchError('UNDELIVERED_CONFIRMATION_REQUIRED', '当前版本尚未导出或写回，请先保存；仍要清理需再次明确确认', { cleanupInfo: info })
+      }
+      const droppedHashes = new Set()
+      for (const v of state.versions) droppedHashes.add(v.hash)
+      for (const m of Object.values(state.materials)) droppedHashes.add(m.hash)
+      this.decks.delete(deckId)
+      this.stacks.delete(deckId)
+      await fs.rm(this.deckDir(deckId), { recursive: true, force: true })
+      const remainingHashes = new Set()
+      for (const other of this.decks.values()) {
+        for (const v of other.versions) remainingHashes.add(v.hash)
+        for (const m of Object.values(other.materials)) remainingHashes.add(m.hash)
+      }
+      for (const hash of droppedHashes) {
+        if (remainingHashes.has(hash)) continue
+        try { await fs.rm(this.blobPath(hash), { force: true }) } catch { /* ignore */ }
+        try { await fs.rm(path.join(this.dataDir, 'renders', hash), { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+      return { ok: true }
+    })
+  }
+}

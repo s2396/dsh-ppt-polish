@@ -1,0 +1,203 @@
+[
+  {
+    "id": "star",
+    "name": "星星",
+    "keywords": [
+      "星",
+      "收藏",
+      "star",
+      "favorite"
+    ]
+  },
+  {
+    "id": "check",
+    "name": "对勾",
+    "keywords": [
+      "勾",
+      "完成",
+      "check",
+      "tick"
+    ]
+  },
+  {
+    "id": "arrow-right",
+    "name": "右箭头",
+    "keywords": [
+      "箭头",
+      "向右",
+      "arrow",
+      "right"
+    ]
+  },
+  {
+    "id": "bulb",
+    "name": "灯泡",
+    "keywords": [
+      "想法",
+      "提示",
+      "创意",
+      "idea",
+      "bulb"
+    ]
+  },
+  {
+    "id": "chart",
+    "name": "图表",
+    "keywords": [
+      "图表",
+      "柱状图",
+      "增长",
+      "chart",
+      "bar"
+    ]
+  },
+  {
+    "id": "gear",
+    "name": "齿轮",
+    "keywords": [
+      "设置",
+      "齿轮",
+      "gear",
+      "settings"
+    ]
+  },
+  {
+    "id": "heart",
+    "name": "爱心",
+    "keywords": [
+      "喜欢",
+      "心",
+      "heart",
+      "like"
+    ]
+  },
+  {
+    "id": "mail",
+    "name": "邮件",
+    "keywords": [
+      "邮件",
+      "信封",
+      "mail",
+      "email"
+    ]
+  },
+  {
+    "id": "user",
+    "name": "用户",
+    "keywords": [
+      "人",
+      "用户",
+      "头像",
+      "user",
+      "person"
+    ]
+  },
+  {
+    "id": "calendar",
+    "name": "日历",
+    "keywords": [
+      "日期",
+      "日历",
+      "计划",
+      "calendar",
+      "date"
+    ]
+  },
+  {
+    "id": "clock",
+    "name": "时钟",
+    "keywords": [
+      "时间",
+      "时钟",
+      "clock",
+      "time"
+    ]
+  },
+  {
+    "id": "folder",
+    "name": "文件夹",
+    "keywords": [
+      "文件夹",
+      "目录",
+      "folder"
+    ]
+  },
+  {
+    "id": "cloud",
+    "name": "云朵",
+    "keywords": [
+      "云",
+      "cloud"
+    ]
+  },
+  {
+    "id": "warning",
+    "name": "警告",
+    "keywords": [
+      "警告",
+      "提醒",
+      "注意",
+      "warning",
+      "alert"
+    ]
+  },
+  {
+    "id": "plus",
+    "name": "加号",
+    "keywords": [
+      "新增",
+      "加号",
+      "添加",
+      "plus",
+      "add"
+    ]
+  },
+  {
+    "id": "search",
+    "name": "搜索",
+    "keywords": [
+      "搜索",
+      "查找",
+      "放大镜",
+      "search"
+    ]
+  },
+  {
+    "id": "image",
+    "name": "图片",
+    "keywords": [
+      "图片",
+      "照片",
+      "image",
+      "photo"
+    ]
+  },
+  {
+    "id": "text",
+    "name": "文字",
+    "keywords": [
+      "文字",
+      "文本",
+      "text"
+    ]
+  },
+  {
+    "id": "shape",
+    "name": "形状",
+    "keywords": [
+      "形状",
+      "方块",
+      "shape"
+    ]
+  },
+  {
+    "id": "trash",
+    "name": "删除",
+    "keywords": [
+      "删除",
+      "垃圾桶",
+      "trash",
+      "delete"
+    ]
+  }
+]
