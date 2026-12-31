@@ -29,6 +29,7 @@ const SHARED_GLOBAL_PATTERNS = [
 export function canonicalXml(xml) {
   let text = String(xml).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const tokens = []
+  const stack = []
   let i = 0
   while (i < text.length) {
     if (text[i] === '<') {
@@ -46,6 +47,7 @@ export function canonicalXml(xml) {
       if (raw.startsWith('<?') || raw.startsWith('<!')) continue
       if (raw.startsWith('</')) {
         const name = raw.slice(2).match(/^\s*([^\s>]+)/)?.[1] || ''
+        stack.pop()
         tokens.push(`</${name}>`)
         continue
       }
@@ -61,12 +63,16 @@ export function canonicalXml(xml) {
       const selfClose = raw.endsWith('/>')
       const attrText = attrs.map(([k, v]) => ` ${k}="${String(v).replace(/"/g, '&quot;')}"`).join('')
       tokens.push(selfClose ? `<${name}${attrText}/>` : `<${name}${attrText}>`)
+      if (!selfClose) stack.push(name)
     } else {
       let j = text.indexOf('<', i)
       if (j < 0) j = text.length
       const value = text.slice(i, j)
       i = j
-      if (value.trim().length > 0) tokens.push(value)
+      const localName = stack.length > 0 ? String(stack[stack.length - 1]).split(':').pop() : ''
+      // Text runs such as <a:t> may legitimately contain only spaces; those
+      // spaces are content, unlike formatting whitespace between elements.
+      if (localName === 't' || value.trim().length > 0) tokens.push(value)
     }
   }
   return tokens.join('')
@@ -187,7 +193,15 @@ export function inspectSlide(slideXml, slideSize) {
 function partDigest(zip, part) {
   const bytes = zip.get(part)
   if (!bytes) return 'MISSING'
-  if (/\.(xml|rels)$/i.test(part)) return sha256(canonicalXml(bytes.toString('utf8')))
+  if (/\.rels$/i.test(part)) {
+    // Relationship order and XML formatting are serialization details, not
+    // content: compare the relationship set by its stable identity fields.
+    const rels = parseRels(bytes.toString('utf8'))
+      .map((rel) => `${rel.id}\u0000${rel.type}\u0000${rel.target}\u0000${rel.targetMode}`)
+      .sort()
+    return sha256(`relationships\u0000${rels.join('\n')}`)
+  }
+  if (/\.xml$/i.test(part)) return sha256(canonicalXml(bytes.toString('utf8')))
   return sha256(bytes)
 }
 
@@ -227,24 +241,63 @@ function closuresEqual(a, b) {
   return true
 }
 
-/**
- * @param {string} baseXml
- * @param {string} candidateXml
- */
-function contentTypesPreserved(baseXml, candidateXml) {
-  const collect = (xml) => {
-    /** @type {Map<string,string>} */
-    const map = new Map()
-    for (const m of xml.matchAll(/<(?:[A-Za-z0-9_]+:)?(Override|Default)\b[^>]*>/g)) {
-      const attrs = parseAttrs(m[0])
-      const key = m[1] === 'Override' ? `O:${attrs.PartName}` : `D:${attrs.Extension}`
-      map.set(key, attrs.ContentType)
+/** @param {string} xml */
+function parseContentTypes(xml) {
+  /** @type {{ overrides: Map<string,string>, defaults: Map<string,string> }} */
+  const result = { overrides: new Map(), defaults: new Map() }
+  for (const m of xml.matchAll(/<(?:[A-Za-z0-9_]+:)?(Override|Default)\b[^>]*>/g)) {
+    const attrs = parseAttrs(m[0])
+    if (m[1] === 'Override') {
+      if (attrs.PartName) result.overrides.set(attrs.PartName, attrs.ContentType || '')
+    } else if (attrs.Extension) {
+      result.defaults.set(attrs.Extension.toLowerCase(), attrs.ContentType || '')
     }
-    return map
   }
-  const base = collect(baseXml), cand = collect(candidateXml)
-  for (const [k, v] of base) if (cand.get(k) !== v) return false
-  return true
+  return result
+}
+
+/**
+ * @param {string} part
+ * @param {{ overrides: Map<string,string>, defaults: Map<string,string> }} types
+ */
+function effectiveContentType(part, types) {
+  const override = types.overrides.get(`/${part}`)
+  if (override !== undefined) return override
+  const dot = part.lastIndexOf('.')
+  if (dot < 0) return undefined
+  return types.defaults.get(part.slice(dot + 1).toLowerCase())
+}
+
+/** @param {string} name */
+function isContentPart(name) {
+  return name !== '[Content_Types].xml' && !name.endsWith('/')
+}
+
+/**
+ * Content-type declarations are an index, not slide content. Tools may
+ * normalize attribute order, drop unused or malformed legacy declarations, or
+ * rewrite declarations for parts they removed. Validate what actually matters:
+ * every candidate part resolves to a type, and every part present in both
+ * packages keeps the same effective type.
+ * @param {Map<string, Buffer>} baseZip
+ * @param {Map<string, Buffer>} candZip
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+function contentTypesValid(baseZip, candZip) {
+  if (!candZip.has('[Content_Types].xml')) return { ok: false, reason: '内容类型声明文件缺失' }
+  const baseTypes = parseContentTypes(getText(baseZip, '[Content_Types].xml') || '')
+  const candTypes = parseContentTypes(getText(candZip, '[Content_Types].xml') || '')
+  for (const name of candZip.keys()) {
+    if (!isContentPart(name)) continue
+    if (!effectiveContentType(name, candTypes)) return { ok: false, reason: `候选部件缺少内容类型声明：${name}` }
+  }
+  for (const name of baseZip.keys()) {
+    if (!isContentPart(name) || !candZip.has(name)) continue
+    const before = effectiveContentType(name, baseTypes)
+    const after = effectiveContentType(name, candTypes)
+    if (before !== undefined && before !== after) return { ok: false, reason: `内容类型声明被改写：${name}` }
+  }
+  return { ok: true }
 }
 
 /**
@@ -298,10 +351,9 @@ export function validateCandidate({ baseBytes, candidateBytes, annotatedPages, d
       }
     }
   }
-  if (baseZip.has('[Content_Types].xml') && candZip.has('[Content_Types].xml')) {
-    if (!contentTypesPreserved(getText(baseZip, '[Content_Types].xml') || '', getText(candZip, '[Content_Types].xml') || '')) {
-      return { ok: false, code: 'SHARED_PART_CHANGED', reason: '内容类型声明被删除或改写', changedPages: [] }
-    }
+  if (baseZip.has('[Content_Types].xml')) {
+    const contentTypes = contentTypesValid(baseZip, candZip)
+    if (contentTypes.ok === false) return { ok: false, code: 'SHARED_PART_CHANGED', reason: contentTypes.reason, changedPages: [] }
   }
 
   const annotatedSet = new Set(annotatedPages)

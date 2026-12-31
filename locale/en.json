@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PPT Polish Workbench",
+    "description": "A native PPTX polish workbench inside DeepSeek Harness. Import a .pptx into an isolated working copy, mark slide previews with rectangles, arrows, freehand circles or highlights, and describe the revision. Collapse the note or draw another mark, then click an existing mark to reopen and refine its instruction before submitting. Each import binds its own dedicated DSH conversation; the AI applies local edits to native editable objects while unmarked pages stay untouched. Validated candidates become previewed, rollback-capable versions. Supports multi-page batches, image/icon materials, press-and-hold comparison, export, conflict-aware in-place writeback with backup and read-back verification, and cleanup limited to workbench data. It has no built-in model or manual layout editor and does not guarantee table/chart data reflow, SmartArt, animation changes, or editing text inside images."
+  }
+}

@@ -1,4 +1,4 @@
 - insert:
-    - id: ppt-workbench
-      name: '@local/ppt-workbench'
+    - id: ppt-polish
+      name: 'dsh-ppt-polish'
       config: {}

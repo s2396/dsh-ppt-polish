@@ -1,4 +1,4 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { makeEnv, importBasic, addRect, solidPng } from './helpers.js'
@@ -39,6 +39,8 @@ test('七类快捷意图与自由说明的完整性规则按领域规则判定',
   assert.equal(a.complete, true)
   a = await create({ intent: 'add', addType: 'image' })
   assert.equal(a.complete, false)
+  a = await create({ intent: 'add', text: '在标题旁边补一个流程箭头' })
+  assert.equal(a.complete, true)
 
   a = await create({ intent: 'other', text: '   ' })
   assert.equal(a.complete, false)
@@ -56,6 +58,10 @@ test('本地图片素材与内置图标可补齐换图/补图标标注，非法�
   await assert.rejects(
     () => w.addMaterial(deck.id, { name: '假图.png', bytes: Buffer.from('not an image') }),
     (error) => error.code === 'UNSUPPORTED_IMAGE',
+  )
+  await assert.rejects(
+    () => w.addMaterial(deck.id, { name: '动图.gif', bytes: Buffer.from('GIF89a\x01\x00\x01\x00', 'latin1') }),
+    (error) => error.code === 'UNSUPPORTED_IMAGE' && /GIF/.test(error.message),
   )
   const material = await w.addMaterial(deck.id, { name: '新图.png', bytes: solidPng(40, 30, [10, 20, 30, 255]) })
   assert.equal(material.mime, 'image/png')

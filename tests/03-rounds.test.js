@@ -1,8 +1,8 @@
-﻿// @ts-nocheck
+// @ts-nocheck
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fsSync from 'node:fs'
-import { makeEnv, importBasic, addRect, appendSlideText, produceCandidate, SESSION, fs, path } from './helpers.js'
+import { makeEnv, importBasic, addRect, appendSlideText, makePptx, produceCandidate, SESSION, fs, path } from './helpers.js'
 import { Workbench } from '../src/core/workbench.js'
 
 function patchSlide(entries, number, transform) {
@@ -97,6 +97,80 @@ test('部分成功保留已完成改动，未完成标注带原因留在原页�
   assert.equal(remain.submittable, true)
   assert.equal(view.lastRound.notDoneCount, 1)
   assert.equal(view.lastRound.archived.length, 1)
+})
+
+test('一轮可以同时提交并修改分布在多页的标注，合并发布为一个新版本', async (t) => {
+  const env = await makeEnv(t)
+  const deck = await importBasic(env)
+  const w = env.workbench
+  await addRect(w, deck.id, { pageIndex: 0, text: '重排第一页' })
+  let view = await addRect(w, deck.id, { pageIndex: 1, text: '重排第二页' })
+  const ids = view.annotations.map((a) => a.id)
+  view = await w.submitRound(deck.id, SESSION)
+  const round = view.activeRound
+  assert.equal(env.bridge.prompts.length, 1)
+  assert.match(env.bridge.prompts[0].text, /共 2 条标注/)
+  assert.match(env.bridge.prompts[0].text, /分布在 2 页：第 1、2 页/)
+  assert.match(env.bridge.prompts[0].text, /逐页处理全部标注/)
+  const task = await w.readTask(SESSION, round.id)
+  assert.equal(task.annotations.length, 2)
+  assert.deepEqual(task.annotatedPageNumbers, [1, 2])
+  assert.deepEqual(task.pages.map((p) => p.pageNumber), [1, 2])
+  await w.reportProgress(SESSION, round.id, ids[0], 'started')
+  await produceCandidate(task, (entries) => {
+    patchSlide(entries, 1, (xml) => appendSlideText(xml, '第一页重排'))
+    patchSlide(entries, 2, (xml) => appendSlideText(xml, '第二页重排'))
+  })
+  await w.reportProgress(SESSION, round.id, ids[0], 'done')
+  await w.reportProgress(SESSION, round.id, ids[1], 'done')
+  const result = await w.submitRoundResult(SESSION, round.id, [
+    { annotationId: ids[0], outcome: 'done' },
+    { annotationId: ids[1], outcome: 'done' },
+  ])
+  assert.equal(result.ok, true)
+  assert.equal(result.deck.currentVersion.number, 1)
+  assert.equal(result.deck.annotations.length, 0)
+  assert.equal(result.deck.lastRound.archived.length, 2)
+  assert.equal(result.deck.lastRound.doneCount, 2)
+})
+
+test('专属对话绑定后每轮都发给该对话，其他会话无法读取或改绑，旧稿未绑定仍用提交时的会话', async (t) => {
+  const env = await makeEnv(t)
+  const dedicated = await env.workbench.importDeck({ fileName: '专属对话.pptx', bytes: makePptx({ slides: [{ texts: ['第一页'] }, { texts: ['第二页'] }] }), sessionId: 'session-dedicated' })
+  assert.equal(dedicated.boundSessionId, 'session-dedicated')
+  await addRect(env.workbench, dedicated.id, { text: '改标题' })
+  let view = await env.workbench.submitRound(dedicated.id, 'session-other')
+  assert.equal(view.activeRound.sessionId, 'session-dedicated')
+  assert.equal(env.bridge.prompts[0].sessionId, 'session-dedicated')
+  const roundId = view.activeRound.id
+  await assert.rejects(() => env.workbench.readTask('session-other', roundId), (error) => error.code === 'WRONG_SESSION')
+  await env.workbench.readTask('session-dedicated', roundId)
+  await assert.rejects(() => env.workbench.bindDeckSession(dedicated.id, 'session-new'), (error) => error.code === 'SESSION_BOUND')
+  await env.workbench.cancelRound(dedicated.id)
+  await addRect(env.workbench, dedicated.id, { pageIndex: 1, text: '下一页' })
+  view = await env.workbench.submitRound(dedicated.id, 'session-other')
+  assert.equal(view.activeRound.sessionId, 'session-dedicated')
+  assert.equal(env.bridge.prompts[1].sessionId, 'session-dedicated')
+  await env.workbench.cancelRound(dedicated.id)
+
+  const legacy = await importBasic(env)
+  assert.equal(legacy.boundSessionId, null)
+  await addRect(env.workbench, legacy.id, { text: '改旧稿' })
+  view = await env.workbench.submitRound(legacy.id, 'session-legacy-current')
+  assert.equal(view.activeRound.sessionId, 'session-legacy-current')
+  assert.equal(env.bridge.prompts[2].sessionId, 'session-legacy-current')
+})
+
+test('导入后的稿件可以绑定到刚创建的新对话，重复绑定同一会话幂等并持久化', async (t) => {
+  const env = await makeEnv(t)
+  const deck = await importBasic(env)
+  assert.equal(deck.boundSessionId, null)
+  const bound = await env.workbench.bindDeckSession(deck.id, 'session-new-chat')
+  assert.equal(bound.boundSessionId, 'session-new-chat')
+  const again = await env.workbench.bindDeckSession(deck.id, 'session-new-chat')
+  assert.equal(again.boundSessionId, 'session-new-chat')
+  await assert.rejects(() => env.workbench.bindDeckSession(deck.id, 'session-another'), (error) => error.code === 'SESSION_BOUND')
+  assert.equal((await env.workbench.listDecks()).find((d) => d.id === deck.id).boundSessionId, 'session-new-chat')
 })
 
 test('AI 声称完成但页面没有实际改动会被降级，全部无改动则不产版本', async (t) => {
@@ -205,6 +279,24 @@ test('候选渲染失败时不发布新版本并完整恢复草稿', async (t) =
   assert.equal(view.annotations.length, 1)
   assert.equal(view.annotations[0].status, 'draft')
   assert.equal(view.lastRound.code, 'RENDER_FAILED')
+})
+
+test('全部标注如实报告未完成时无需候选也保留逐条原因、不产版本并恢复草稿', async (t) => {
+  const { env, deck, round, annotation } = await startRound(t)
+  const w = env.workbench
+  await w.readTask(SESSION, round.id)
+  await assert.rejects(
+    () => w.submitRoundResult(SESSION, round.id, [{ annotationId: annotation.id, outcome: 'not_done', reason: '表格数据修改不在第一版支持范围' }]),
+    (error) => error.code === 'NO_USABLE_CHANGE',
+  )
+  const view = await w.getDeck(deck.id)
+  assert.equal(view.currentVersionId, 'v0')
+  assert.equal(view.versions.length, 1)
+  assert.equal(view.activeRound, null)
+  assert.equal(view.annotations[0].status, 'draft')
+  assert.match(view.annotations[0].reason, /表格数据/)
+  assert.equal(view.lastRound.status, 'failed')
+  assert.match(view.lastRound.items.find((i) => i.annotationId === annotation.id).reason, /表格数据/)
 })
 
 test('无效交回结果整轮失败并恢复草稿', async (t) => {

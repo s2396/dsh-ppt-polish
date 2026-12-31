@@ -9,7 +9,7 @@ const PREFIX = '/__ppt-workbench'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PACKAGE_ROOT = path.resolve(HERE, '..', '..')
 
-export const name = 'ppt-workbench'
+export const name = 'ppt-polish'
 export const inject = ['webServer', 'tools', 'agents', 'officeKit']
 
 function loadIconLibrary() {
@@ -46,9 +46,9 @@ function createOfficeRenderer(ctx) {
         extension: 'pptx',
         source,
         maxImages: 200,
-        maxPixels: 80_000_000,
+        maxPixels: 16_000_000,
         maxDimension: 4096,
-        maxBytes: 256 * 1024 * 1024,
+        maxBytes: 200 * 1024 * 1024,
         dpi: 96,
       })
       return {
@@ -81,7 +81,7 @@ function createSessionBridge(ctx) {
     async cancelTurn(sessionId) {
       const agent = ctx.agents.get(sessionId)
       if (!agent) return
-      try { agent.cancel({ kind: 'user' }) } catch { /* turn may already be gone */ }
+      try { agent.cancel({ kind: 'user' }, { keepInbox: true }) } catch { /* turn may already be gone */ }
     },
   }
 }
@@ -128,7 +128,7 @@ function registerTools(ctx, workbench, disposers) {
   disposers.push(ctx.tools.register({
     ...base,
     name: 'ppt_workbench_read_task',
-    description: '读取「框哪改哪」PPT 工作台当前改稿轮次的完整任务清单。返回 candidatePath、输入副本路径、每条标注的结构化信息、干净页/带标注截图路径、素材路径与本轮必须遵守的改稿规则。只能在发起该轮次的当前会话中调用。',
+    description: '读取「PPT 精修工作台」PPT 工作台当前改稿轮次的完整任务清单。返回 candidatePath、输入副本路径、每条标注的结构化信息、干净页/带标注截图路径、素材路径与本轮必须遵守的改稿规则。只能在发起该轮次的当前会话中调用。',
     parameters: {
       type: 'object',
       properties: {
@@ -149,7 +149,7 @@ function registerTools(ctx, workbench, disposers) {
   disposers.push(ctx.tools.register({
     ...base,
     name: 'ppt_workbench_report_progress',
-    description: '为「框哪改哪」PPT 工作台当前轮次逐条上报进度：开始处理某条标注用 started；做完用 done；无法可靠完成用 not_done 并给出非空原因。进度会计入界面状态，但不替代最终的 ppt_workbench_submit_result。',
+    description: '为「PPT 精修工作台」PPT 工作台当前轮次逐条上报进度：开始处理某条标注用 started；做完用 done；无法可靠完成用 not_done 并给出非空原因。进度会计入界面状态，但不替代最终的 ppt_workbench_submit_result。',
     parameters: {
       type: 'object',
       properties: {
@@ -172,7 +172,7 @@ function registerTools(ctx, workbench, disposers) {
   disposers.push(ctx.tools.register({
     ...base,
     name: 'ppt_workbench_submit_result',
-    description: '把「框哪改哪」PPT 工作台当前轮次的候选 PPTX 与逐条结果交回。必须先在任务清单指定的 candidatePath 写入原生可编辑的候选 .pptx，再为本轮每条标注恰好交回一次 done 或 not_done（not_done 必填非空原因）。工作台会校验候选，校验通过才会生成新版本。',
+    description: '把「PPT 精修工作台」PPT 工作台当前轮次的候选 PPTX 与逐条结果交回。必须先在任务清单指定的 candidatePath 写入原生可编辑的候选 .pptx，再为本轮每条标注恰好交回一次 done 或 not_done（not_done 必填非空原因）。工作台会校验候选，校验通过才会生成新版本。',
     parameters: {
       type: 'object',
       properties: {
@@ -224,7 +224,8 @@ function createHandler(workbench) {
         const bytes = await readRaw(req, 300 * 1024 * 1024)
         const fileName = url.searchParams.get('fileName') || ''
         const originalPath = url.searchParams.get('originalPath') || null
-        const deck = await workbench.importDeck({ fileName, bytes, originalPath })
+        const sessionId = url.searchParams.get('sessionId') || null
+        const deck = await workbench.importDeck({ fileName, bytes, originalPath, sessionId })
         return sendJson(res, 200, { ok: true, deck })
       }
       if (method === 'GET' && parts.length === 2 && parts[0] === 'api' && parts[1] === 'icons') {
@@ -283,6 +284,10 @@ function createHandler(workbench) {
           res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store', 'content-length': bytes.length })
           return res.end(bytes)
         }
+        if (parts.length === 4 && parts[3] === 'session' && method === 'POST') {
+          const body = await readJson(req)
+          return sendJson(res, 200, { ok: true, deck: await workbench.bindDeckSession(deckId, body.sessionId) })
+        }
         if (parts.length === 4 && parts[3] === 'submit' && method === 'POST') {
           const body = await readJson(req)
           const deck = await workbench.submitRound(deckId, body.sessionId)
@@ -295,6 +300,11 @@ function createHandler(workbench) {
         if (parts.length === 4 && parts[3] === 'rollback' && method === 'POST') {
           const body = await readJson(req)
           const deck = await workbench.rollbackVersion(deckId, body.versionId, Boolean(body.confirmClearDrafts))
+          return sendJson(res, 200, { ok: true, deck })
+        }
+        if (parts.length === 4 && parts[3] === 'bind-original' && method === 'POST') {
+          const body = await readJson(req)
+          const deck = await workbench.bindOriginalDirectory(deckId, body.directory)
           return sendJson(res, 200, { ok: true, deck })
         }
         if (parts.length === 4 && parts[3] === 'export' && method === 'POST') {

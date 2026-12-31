@@ -111,7 +111,7 @@ export function completeness(annotation) {
   if (intent === 'replace-image' && !hasRole('replace')) missing.push('换图需要附一张本地图片素材')
   if (intent === 'add') {
     if (!ADD_TYPES.includes(annotation.addType)) {
-      missing.push('补元素需要选择要补的是文字、形状、图标还是图片')
+      if (!text) missing.push('补元素需要选择要补的类型，或填写一句自由描述')
     } else if (annotation.addType === 'text') {
       if (!text) missing.push('补文字需要填写要写的文字或说明')
     } else if (annotation.addType === 'shape') {
@@ -134,26 +134,4 @@ export function nextNumber(annotations) {
   let n = 1
   while (used.has(n)) n++
   return n
-}
-
-/** @param {any} annotation */
-export function prepareAnnotation(annotation) {
-  return {
-    id: annotation.id,
-    number: annotation.number,
-    pageIndex: annotation.pageIndex,
-    tool: annotation.tool,
-    geometry: annotation.geometry,
-    style: annotation.style || {},
-    intent: annotation.intent || null,
-    addType: annotation.addType || null,
-    shapeType: annotation.shapeType || null,
-    text: typeof annotation.text === 'string' ? annotation.text : '',
-    materials: Array.isArray(annotation.materials) ? annotation.materials.map((m) => ({ materialId: m.materialId, role: m.role })) : [],
-    targetPictureId: annotation.targetPictureId || null,
-    status: annotation.status || 'draft',
-    reason: annotation.reason || null,
-    createdAt: annotation.createdAt,
-    updatedAt: annotation.updatedAt,
-  }
 }

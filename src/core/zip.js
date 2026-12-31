@@ -17,10 +17,15 @@ export function crc32(bytes) {
 /**
  * Read all entries from a ZIP archive. Supports stored and deflated entries,
  * which covers native PPTX packages produced by common Office toolchains.
+ * Declared and actual decompressed sizes are bounded so untrusted `.pptx`
+ * input cannot expand without limit.
  * @param {Uint8Array} input
+ * @param {{ maxEntryBytes?: number, maxTotalBytes?: number }} [options]
  * @returns {Map<string, Buffer>}
  */
-export function readZipEntries(input) {
+export function readZipEntries(input, options = {}) {
+  const maxEntryBytes = options.maxEntryBytes ?? 256 * 1024 * 1024
+  const maxTotalBytes = options.maxTotalBytes ?? 512 * 1024 * 1024
   const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength)
   let eocd = -1
   for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65557); i--) {
@@ -32,6 +37,7 @@ export function readZipEntries(input) {
   /** @type {Map<string, Buffer>} */
   const entries = new Map()
   let pos = centralOffset
+  let declaredTotal = 0
   for (let index = 0; index < total; index++) {
     if (pos + 46 > buf.length || buf.readUInt32LE(pos) !== 0x02014b50) throw new Error('ZIP 中央目录损坏')
     const flags = buf.readUInt16LE(pos + 8)
@@ -45,14 +51,18 @@ export function readZipEntries(input) {
     if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
       throw new Error('暂不支持 ZIP64 格式的 PPTX')
     }
+    if (uncompressedSize > maxEntryBytes) throw new Error('ZIP 条目解压后超过安全上限')
+    declaredTotal += uncompressedSize
+    if (declaredTotal > maxTotalBytes) throw new Error('ZIP 解压总大小超过安全上限')
     const nameBytes = buf.subarray(pos + 46, pos + 46 + nameLen)
-    const name = nameBytes.toString((flags & 0x0800) ? 'utf8' : 'utf8')
+    const name = nameBytes.toString('utf8')
     const dataStart = localOffset + 30 + buf.readUInt16LE(localOffset + 26) + buf.readUInt16LE(localOffset + 28)
     const data = buf.subarray(dataStart, dataStart + compressedSize)
     let content
     if (method === 0) content = Buffer.from(data)
-    else if (method === 8) content = zlib.inflateRawSync(data)
+    else if (method === 8) content = zlib.inflateRawSync(data, { maxOutputLength: maxEntryBytes })
     else throw new Error(`不支持的 ZIP 压缩方式：${method}`)
+    if (content.length > maxEntryBytes) throw new Error('ZIP 条目解压后超过安全上限')
     entries.set(name, content)
     pos += 46 + nameLen + extraLen + commentLen
   }

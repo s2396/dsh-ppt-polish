@@ -1,8 +1,27 @@
 {
-  "name": "@local/ppt-workbench",
-  "version": "0.1.0",
-  "private": true,
-  "description": "框哪改哪：在 DSH 当前会话右侧栏里框选、标注并把原生 PPTX 改稿交给当前会话 AI",
+  "name": "dsh-ppt-polish",
+  "version": "1.0.0",
+  "description": "PPT 精修工作台：在 DSH 中框选原生 PPTX 的局部，让 AI 精细改稿、校验并版本化，补足整份生成后局部不满意的最后一公里。",
+  "license": "MIT",
+  "author": "s2396",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/s2396/dsh-ppt-polish.git"
+  },
+  "homepage": "https://github.com/s2396/dsh-ppt-polish#readme",
+  "bugs": {
+    "url": "https://github.com/s2396/dsh-ppt-polish/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "ppt",
+    "pptx",
+    "powerpoint",
+    "presentation",
+    "ai-editing"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -17,7 +36,9 @@
     "src",
     "assets",
     "locale/*.json",
-    "docs",
+    "README.md",
+    "LICENSE",
+    "screenshots.json",
     "cordis.patch.yml",
     "icon.svg"
   ],
@@ -34,8 +55,12 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
-        "@deepseek-ai/dsh-client-ui-conversation"
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-workspace-controller",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   },

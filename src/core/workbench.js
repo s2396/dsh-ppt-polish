@@ -4,7 +4,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import {
   ADD_TYPES, INTENT_LABELS, INTENTS, MATERIAL_ROLES, MATERIAL_ROLE_LABELS, SHAPES, TOOL_LABELS, TOOLS,
-  completeness, geometryBounds, nextNumber, normalizeGeometry, prepareAnnotation,
+  completeness, geometryBounds, nextNumber, normalizeGeometry,
 } from './annotations.js'
 import { WorkbenchError } from './errors.js'
 import { inspectPptx, sha256, validateCandidate } from './pptx.js'
@@ -298,9 +298,10 @@ export class Workbench {
       updatedAt: state.deck.updatedAt,
       revision: state.revision || 0,
       originalPath: state.deck.originalPath || null,
+      boundSessionId: state.deck.boundSessionId || null,
       canWriteBack: Boolean(state.deck.originalPath),
       deliveredCurrent,
-      suggestedExportName: current ? `${stemOf(state.deck.name)}-框哪改哪-v${current.number}.pptx` : '',
+      suggestedExportName: current ? `${stemOf(state.deck.name)}-PPT精修-v${current.number}.pptx` : '',
       currentVersionId: deck.currentVersionId,
       currentVersion: current ? structuredClone(current) : null,
       versions: [...state.versions].sort((a, b) => a.number - b.number).map((v) => structuredClone(v)),
@@ -344,13 +345,14 @@ export class Workbench {
   }
 
   /**
-   * @param {{ fileName: string, bytes: Uint8Array | Buffer, originalPath?: string | null }} input
+   * @param {{ fileName: string, bytes: Uint8Array | Buffer, originalPath?: string | null, sessionId?: string | null }} input
    */
-  async importDeck({ fileName, bytes, originalPath }) {
+  async importDeck({ fileName, bytes, originalPath, sessionId }) {
     await this.ready
     if (typeof fileName !== 'string' || !/\.pptx$/i.test(fileName)) {
       throw new WorkbenchError('UNSUPPORTED_FILE', '只支持 .pptx 文件，其他类型不支持也不做静默转换')
     }
+    const displayName = path.basename(String(fileName))
     const buf = Buffer.from(bytes)
     const info = inspectPptx(buf)
     const hash = await this.putBlob(buf)
@@ -362,7 +364,8 @@ export class Workbench {
       schemaVersion: 1,
       revision: 1,
       deck: {
-        id: deckId, name: fileName, originalPath: originalPath || null,
+        id: deckId, name: displayName, originalPath: originalPath || null,
+        boundSessionId: typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null,
         originalFingerprint: { hash, size: buf.length },
         createdAt: now, updatedAt: now, currentVersionId: 'v0',
         deliveredVersionIds: [], activeRoundId: null,
@@ -391,7 +394,8 @@ export class Workbench {
       if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
       const buf = Buffer.from(bytes)
       const mime = detectImageMime(buf)
-      if (!mime) throw new WorkbenchError('UNSUPPORTED_IMAGE', '只支持 PNG、JPEG、GIF、BMP 位图素材，其他格式不支持')
+      if (mime === 'image/gif') throw new WorkbenchError('UNSUPPORTED_IMAGE', '第一版暂不支持 GIF（无法确认动画在原生插入后保留），请使用 PNG、JPEG 或 BMP')
+      if (!mime) throw new WorkbenchError('UNSUPPORTED_IMAGE', '只支持 PNG、JPEG、BMP 位图素材，其他格式不支持')
       const hash = await this.putBlob(buf)
       const id = `m${++state.counters.material}`
       const meta = { id, name: safeFileName(name || `素材.${mime.split('/')[1]}`), mime, size: buf.length, hash, createdAt: this.clock(), builtinIconId: null }
@@ -569,9 +573,29 @@ export class Workbench {
     })
   }
 
+  /** @param {string} deckId @param {string} sessionId */
+  async bindDeckSession(deckId, sessionId) {
+    await this.ready
+    if (!sessionId || typeof sessionId !== 'string') throw new WorkbenchError('NO_SESSION', '没有可用的会话')
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      const existing = state.deck.boundSessionId
+      if (existing && existing !== sessionId) throw new WorkbenchError('SESSION_BOUND', '这份稿件已绑定到另一个对话')
+      if (!existing) {
+        if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '改稿进行中，不能更换稿件绑定的对话')
+        state.deck.boundSessionId = sessionId
+        this.touch(state)
+        await this.saveState(state)
+      }
+      return this.view(state)
+    })
+  }
+
   /** @param {any} state @param {any} round */
   patchPromptText(state, round) {
-    return `你是当前会话的 AI，请完成「框哪改哪」PPT 工作台提交的改稿任务 ${round.id}（稿件：${state.deck.name}，基础版本：v${round.baseVersionNumber}，共 ${round.annotationIds.length} 条标注）。请先调用 ppt_workbench_read_task 读取任务清单（roundId: ${round.id}），按清单中的规则修改隔离副本，把候选 PPTX 写到清单指定的 candidatePath；用 ppt_workbench_report_progress 逐条上报进度，最后调用 ppt_workbench_submit_result 交回每条标注 done/not_done 及原因。不得修改原文件或基础版本。`
+    const pageNumbers = [...new Set(round.snapshots.map((s) => s.pageIndex + 1))].sort((a, b) => a - b)
+    return `你是当前会话的 AI，请完成「PPT 精修工作台」提交的改稿任务 ${round.id}（稿件：${state.deck.name}，基础版本：v${round.baseVersionNumber}，共 ${round.annotationIds.length} 条标注，分布在 ${pageNumbers.length} 页：第 ${pageNumbers.join('、')} 页）。请先调用 ppt_workbench_read_task 读取任务清单（roundId: ${round.id}），按清单中的规则修改隔离副本；本轮可能跨多页，请逐页处理全部标注，把各页改动合并写入同一个候选 PPTX，不要只改其中一页。把候选写到清单指定的 candidatePath；用 ppt_workbench_report_progress 逐条上报进度，最后调用 ppt_workbench_submit_result 交回每条标注 done/not_done 及原因。不得修改原文件或基础版本。`
   }
 
   /** @param {string} deckId @param {string} sessionId */
@@ -581,7 +605,8 @@ export class Workbench {
       const state = this.decks.get(deckId)
       if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
       if (state.activeRoundId) throw new WorkbenchError('ROUND_IN_PROGRESS', '本轮改稿尚未结束，不能再次提交')
-      if (!sessionId || typeof sessionId !== 'string') throw new WorkbenchError('NO_SESSION', '没有可用的当前会话')
+      const targetSessionId = state.deck.boundSessionId || sessionId
+      if (!targetSessionId || typeof targetSessionId !== 'string') throw new WorkbenchError('NO_SESSION', '没有可用的当前会话')
       if (!this.bridge) throw new WorkbenchError('SESSION_BRIDGE_UNAVAILABLE', '当前会话通道不可用')
       const submittable = state.annotations.filter((a) => a.status !== 'submitted' && completeness(a).complete)
       if (submittable.length === 0) throw new WorkbenchError('NO_SUBMITTABLE_ANNOTATIONS', '没有可提交的标注，请先补全至少一条标注')
@@ -594,7 +619,7 @@ export class Workbench {
       const snapshots = submittable.map((a) => structuredClone(a))
       /** @type {any} */
       const round = {
-        id: roundId, number, sessionId, baseVersionId: base.id, baseVersionNumber: base.number,
+        id: roundId, number, sessionId: targetSessionId, baseVersionId: base.id, baseVersionNumber: base.number,
         status: 'queued', createdAt: now, startedAt: null, endedAt: null,
         annotationIds: snapshots.map((s) => s.id), snapshots,
         items: Object.fromEntries(snapshots.map((s) => [s.id, { state: 'pending', reason: null, updatedAt: now }])),
@@ -615,7 +640,7 @@ export class Workbench {
       this.touch(state)
       await this.saveState(state)
       try {
-        const promptResult = await this.bridge.sendPrompt(sessionId, { id: round.promptMessageId, text: this.patchPromptText(state, round) })
+        const promptResult = await this.bridge.sendPrompt(targetSessionId, { id: round.promptMessageId, text: this.patchPromptText(state, round) })
         if (promptResult?.started) {
           round.status = 'running'
           round.startedAt = this.clock()
@@ -700,6 +725,7 @@ export class Workbench {
       baseVersionId: base.id, baseVersionNumber: base.number,
       pageCount: base.pageCount, slideSize: base.pageInfo?.slideSize || null,
       candidatePath, inputCopyPath: path.join(inputDir, 'base.pptx'),
+      annotatedPageNumbers: manifestPages.map((page) => page.pageNumber),
       annotations, pages: manifestPages, rules: TASK_RULES,
     }
     await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2))
@@ -772,11 +798,15 @@ export class Workbench {
       }
       const invalid = this.validateOutcomes(round, outcomes)
       if (invalid) return fail('INVALID_RESULT', invalid)
+      const outcomeReasons = Object.fromEntries(outcomes.filter((o) => o.outcome === 'not_done').map((o) => [o.annotationId, o.reason.trim()]))
+      if (outcomes.every((o) => o.outcome === 'not_done')) {
+        return fail('NO_USABLE_CHANGE', '本轮所有标注都未完成，没有可发布的新版本', outcomeReasons)
+      }
       const expected = path.resolve(this.workspaceDir(state.deck.id, round.id), 'output', 'candidate.pptx')
-      if (candidatePath !== undefined && path.resolve(String(candidatePath)) !== expected) return fail('INVALID_RESULT', '候选文件必须位于任务清单指定的输出位置')
+      if (candidatePath !== undefined && path.resolve(String(candidatePath)) !== expected) return fail('INVALID_RESULT', '候选文件必须位于任务清单指定的输出位置', outcomeReasons)
       let candidateBytes
       try { candidateBytes = await fs.readFile(expected) }
-      catch { return fail('INVALID_RESULT', '没有找到候选 PPTX，请写入指定输出位置后再交回结果') }
+      catch { return fail('INVALID_RESULT', '没有找到候选 PPTX，请写入指定输出位置后再交回结果', outcomeReasons) }
       const base = state.versions.find((v) => v.id === round.baseVersionId)
       if (!base) return fail('INTERNAL_ERROR', '基础版本缺失')
       const baseBytes = await this.getBlob(base.hash)
@@ -1006,7 +1036,26 @@ export class Workbench {
       state.deck.deliveredVersionIds = [...delivered]
       this.touch(state)
       await this.saveState(state)
-      return { bytes, name: `${stemOf(state.deck.name)}-框哪改哪-v${version.number}.pptx`, versionId: version.id, deck: this.view(state) }
+      return { bytes, name: `${stemOf(state.deck.name)}-PPT精修-v${version.number}.pptx`, versionId: version.id, deck: this.view(state) }
+    })
+  }
+
+  /** @param {string} deckId @param {string} directory */
+  async bindOriginalDirectory(deckId, directory) {
+    await this.ready
+    return this.lockDeck(deckId, async () => {
+      const state = this.decks.get(deckId)
+      if (!state) throw new WorkbenchError('NOT_FOUND', '稿件不存在')
+      if (typeof directory !== 'string' || !directory.trim()) throw new WorkbenchError('INVALID_DIRECTORY', '请选择原文件所在的文件夹')
+      const originalPath = path.join(path.resolve(directory), path.basename(state.deck.name))
+      let info
+      try { info = await fs.stat(originalPath) }
+      catch { throw new WorkbenchError('ORIGINAL_MISSING', `所选文件夹里没有找到原文件「${state.deck.name}」，无法绑定写回目标`) }
+      if (!info.isFile()) throw new WorkbenchError('ORIGINAL_MISSING', `所选文件夹里的「${state.deck.name}」不是文件，无法绑定写回目标`)
+      state.deck.originalPath = originalPath
+      this.touch(state)
+      await this.saveState(state)
+      return this.view(state)
     })
   }
 
@@ -1022,6 +1071,7 @@ export class Workbench {
       const current = state.versions.find((v) => v.id === state.deck.currentVersionId)
       if (!current) throw new WorkbenchError('VERSION_BYTES_MISSING', '当前版本缺失')
       const currentBytes = await this.getBlob(current.hash)
+      const currentHash = sha256(currentBytes)
       let originalBytes
       try { originalBytes = await fs.readFile(originalPath) }
       catch (error) {
@@ -1029,6 +1079,28 @@ export class Workbench {
         return { ok: false, code, message: code === 'ORIGINAL_MISSING' ? '原文件已不存在，无法写回' : '无法读取原文件，请检查权限或关闭占用程序后重试' }
       }
       const originalHash = sha256(originalBytes)
+
+      // Repeating save on an already up-to-date original is a successful no-op: never add another backup.
+      if (originalHash === currentHash) {
+        let changed = false
+        const fingerprint = state.deck.originalFingerprint
+        if (!fingerprint || fingerprint.hash !== originalHash || fingerprint.size !== originalBytes.length) {
+          state.deck.originalFingerprint = { hash: originalHash, size: originalBytes.length }
+          changed = true
+        }
+        const delivered = new Set(state.deck.deliveredVersionIds || [])
+        if (!delivered.has(current.id)) {
+          delivered.add(current.id)
+          state.deck.deliveredVersionIds = [...delivered]
+          changed = true
+        }
+        if (changed) {
+          this.touch(state)
+          await this.saveState(state)
+        }
+        return { ok: true, alreadyCurrent: true, backupPath: null, versionId: current.id, deck: this.view(state) }
+      }
+
       const expectedHash = state.deck.originalFingerprint?.hash
       if (originalHash !== expectedHash) {
         if (options.conflictResolution === 'abort') return { ok: false, code: 'WRITE_BACK_ABORTED', message: '已放弃写回，原文件未改变' }
@@ -1040,6 +1112,22 @@ export class Workbench {
       const originalBase = path.basename(originalPath)
       const ext = path.extname(originalBase)
       const stem = originalBase.slice(0, originalBase.length - ext.length)
+      const tempPath = path.join(originalDir, `.${originalBase}.ppt-workbench-${crypto.randomUUID()}.tmp`)
+      const discard = async (...paths) => {
+        for (const target of paths) {
+          if (!target) continue
+          try { await fs.rm(target, { force: true }) } catch { /* ignore */ }
+        }
+      }
+
+      // Stage the complete replacement first; a failed staging write never creates a backup or touches the original.
+      try {
+        await fs.writeFile(tempPath, currentBytes)
+      } catch (error) {
+        await discard(tempPath)
+        return { ok: false, code: 'WRITE_FAILED', message: `写回失败：${error instanceof Error ? error.message : String(error)}；原文件未改变，也未新增备份` }
+      }
+
       const stamp = new Date(this.clock()).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
       let backupPath = ''
       let backupCreated = false
@@ -1051,37 +1139,54 @@ export class Workbench {
           backupCreated = true
           break
         } catch (error) {
-          if (error?.code !== 'EEXIST') return { ok: false, code: 'BACKUP_FAILED', message: '无法创建原文件备份，未执行写回' }
+          if (error?.code !== 'EEXIST') {
+            await discard(tempPath)
+            return { ok: false, code: 'BACKUP_FAILED', message: '无法创建原文件备份，未执行写回；原文件未改变，也未新增备份' }
+          }
         }
       }
-      if (!backupCreated) return { ok: false, code: 'BACKUP_FAILED', message: '无法创建唯一的原文件备份，未执行写回' }
+      if (!backupCreated) {
+        await discard(tempPath)
+        return { ok: false, code: 'BACKUP_FAILED', message: '无法创建唯一的原文件备份，未执行写回；原文件未改变，也未新增备份' }
+      }
       try {
         const check = await fs.readFile(backupPath)
-        if (sha256(check) !== originalHash) return { ok: false, code: 'BACKUP_FAILED', message: '备份校验失败，未执行写回', backupPath }
+        if (sha256(check) !== originalHash) throw new Error('backup digest mismatch')
       } catch {
-        return { ok: false, code: 'BACKUP_FAILED', message: '备份校验失败，未执行写回', backupPath }
+        await discard(backupPath, tempPath)
+        return { ok: false, code: 'BACKUP_FAILED', message: '备份校验失败，未执行写回；原文件未改变，也未新增备份' }
       }
-      const tempPath = path.join(originalDir, `.${originalBase}.ppt-workbench-${crypto.randomUUID()}.tmp`)
+
       try {
-        await fs.writeFile(tempPath, currentBytes)
         await this.rename(tempPath, originalPath)
       } catch (error) {
-        try { await fs.rm(tempPath, { force: true }) } catch { /* ignore */ }
+        await discard(tempPath, backupPath)
         const busy = ['EBUSY', 'EPERM', 'EACCES', 'ETXTBSY', 'EISDIR'].includes(error?.code)
         return {
           ok: false,
           code: busy ? 'ORIGINAL_BUSY' : 'WRITE_FAILED',
-          message: busy ? '原文件可能正被 PowerPoint/WPS 占用，请关闭后重试；原文件未被破坏' : `写回失败：${error instanceof Error ? error.message : String(error)}`,
-          backupPath,
+          message: busy ? '原文件可能正被 PowerPoint/WPS 占用，原文件未被改动，也未留下多余备份；请关闭后重试' : `写回失败：${error instanceof Error ? error.message : String(error)}；原文件未被改动，也未留下多余备份`,
         }
       }
-      state.deck.originalFingerprint = { hash: sha256(currentBytes), size: currentBytes.length }
+
+      // Read the target back before reporting success: the original path itself must contain current version bytes.
+      let writtenBytes
+      try {
+        writtenBytes = await fs.readFile(originalPath)
+      } catch {
+        return { ok: false, code: 'WRITE_VERIFY_FAILED', message: '写回后无法重新读取原文件进行校验；已保留写回前备份，请先确认原文件再重试', backupPath }
+      }
+      if (sha256(writtenBytes) !== currentHash) {
+        return { ok: false, code: 'WRITE_VERIFY_FAILED', message: '原文件回读内容与当前版本不一致，未能确认原位写回成功；已保留写回前备份', backupPath }
+      }
+
+      state.deck.originalFingerprint = { hash: currentHash, size: currentBytes.length }
       const delivered = new Set(state.deck.deliveredVersionIds || [])
       delivered.add(current.id)
       state.deck.deliveredVersionIds = [...delivered]
       this.touch(state)
       await this.saveState(state)
-      return { ok: true, backupPath, versionId: current.id, deck: this.view(state) }
+      return { ok: true, alreadyCurrent: false, backupPath, versionId: current.id, replacedOriginal: true, deck: this.view(state) }
     })
   }
 
