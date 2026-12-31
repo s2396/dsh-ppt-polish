@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
       ['line', '直线'], ['arrow', '箭头'], ['connector', '连接线'], ['color-block', '色块'],
     ]
     const ROLE_LABELS = { replace: '替换目标图片', new: '新增图片', icon: '图标', reference: '参考素材' }
+    const TOOL_LABELS = Object.fromEntries(TOOLS)
     const PALETTE = ['#2563eb', '#ea580c', '#dc2626', '#059669', '#9333ea', '#0891b2', '#ca8a04', '#db2777']
 
     const CSS = `
@@ -54,14 +55,42 @@ window.__ModuleLoader__.load({
       .pptw-toolbar{display:flex;align-items:center;gap:5px;padding:6px 10px;border-bottom:1px solid var(--dsw-alias-border-l1);flex-wrap:wrap;background:var(--dsw-alias-bg-base)}
       .pptw-toolbar .pptw-sep{width:1px;height:18px;background:var(--dsw-alias-border-l2);margin:0 2px}
       .pptw-main{display:flex;flex-direction:column;flex:1;min-height:0}
+      .pptw-workspace{display:flex;flex:1;min-height:0;min-width:0}
       .pptw-thumbs{display:flex;gap:6px;padding:7px 10px;overflow-x:auto;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-base);flex:0 0 auto}
       .pptw-thumb{position:relative;flex:0 0 auto;width:78px;height:46px;padding:0;border:2px solid transparent;border-radius:5px;overflow:hidden;background:var(--dsw-alias-bg-layer-2);cursor:pointer}
       .pptw-thumb.active{border-color:var(--dsw-alias-brand-primary)}
       .pptw-thumb img{width:100%;height:100%;object-fit:contain;display:block}
       .pptw-thumb .num{position:absolute;left:3px;bottom:2px;font-size:10px;padding:0 4px;border-radius:4px;background:var(--dsw-alias-bg-overlay);border:1px solid var(--dsw-alias-border-l1)}
       .pptw-thumb .badge{position:absolute;right:3px;top:2px;font-size:10px;padding:0 4px;border-radius:8px;background:var(--dsw-alias-brand-primary);color:var(--dsw-alias-label-on-color)}
-      .pptw-canvas-area{position:relative;flex:1;min-height:220px;display:flex;background:var(--dsw-alias-bg-layer-2)}
+      .pptw-canvas-area{position:relative;flex:1;min-width:0;min-height:220px;display:flex;background:var(--dsw-alias-bg-layer-2)}
       .pptw-canvas-viewport{position:relative;flex:1;min-width:0;min-height:0;overflow:hidden;outline:none}
+      .pptw-ann-panel{flex:0 0 286px;width:286px;min-width:0;min-height:0;display:flex;flex-direction:column;border-left:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+      .pptw-ann-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 11px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+      .pptw-ann-head .title{font-size:13px;font-weight:600}
+      .pptw-ann-head .pptw-hint{margin-top:1px}
+      .pptw-ann-count{min-width:24px;height:22px;padding:0 7px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;background:var(--dsw-alias-button-ghost-active-fill,var(--dsw-alias-bg-layer-2));color:var(--dsw-alias-brand-primary);font-size:11px;font-weight:600}
+      .pptw-ann-list{flex:1;min-height:0;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px}
+      .pptw-ann-empty{padding:20px 12px;border:1px dashed var(--dsw-alias-border-l2);border-radius:10px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:1.7;text-align:center}
+      .pptw-ann-card{flex:0 0 auto;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-base);overflow:hidden}
+      .pptw-ann-card.active{border-color:var(--dsw-alias-brand-primary);box-shadow:0 0 0 1px var(--dsw-alias-brand-primary)}
+      .pptw-ann-card-head{display:flex;align-items:center;gap:8px;padding:8px 9px;cursor:pointer;outline:none}
+      .pptw-ann-card-head:hover{background:var(--dsw-alias-bg-layer-2)}
+      .pptw-ann-card-head:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-brand-primary) inset}
+      .pptw-ann-card.placeholder .pptw-ann-card-head{cursor:default}
+      .pptw-ann-badge{display:inline-flex;align-items:center;justify-content:center;width:23px;height:23px;border-radius:6px;color:#fff;font-weight:700;font-size:12px;flex:0 0 auto}
+      .pptw-ann-summary{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+      .pptw-ann-title{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;white-space:nowrap}
+      .pptw-ann-tool{font-size:10px;font-weight:500;color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1);border-radius:999px;padding:0 6px;line-height:1.55}
+      .pptw-ann-state{font-size:10px;font-weight:500;border-radius:999px;padding:0 6px;line-height:1.55;border:1px solid currentColor}
+      .pptw-ann-state.ok{color:var(--dsw-alias-state-success-primary)}
+      .pptw-ann-state.todo{color:var(--dsw-alias-state-warn-primary)}
+      .pptw-ann-snippet{font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .pptw-ann-edit{font-size:11px;color:var(--dsw-alias-brand-primary);flex:0 0 auto}
+      .pptw-ann-card-body{display:flex;flex-direction:column;gap:8px;padding:9px;border-top:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
+      .pptw-ann-card-body label{display:block;margin-bottom:3px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+      .pptw-ann-card-body textarea.pptw-field{min-height:76px}
+      .pptw-ann-card-actions{display:flex;justify-content:flex-end;gap:6px}
+      .pptw-editor-fields{display:flex;flex-direction:column;gap:8px}
       .pptw-canvas-viewport.drop-active{outline:2px dashed var(--dsw-alias-brand-primary);outline-offset:-6px}
       .pptw-stage{position:absolute;left:50%;top:50%;transform-origin:center center;background:var(--dsw-alias-bg-layer-1);box-shadow:none;border:1px solid var(--dsw-alias-border-l1)}
       .pptw-slide-img{width:100%;height:100%;display:block;user-select:none;pointer-events:none}
@@ -126,6 +155,20 @@ window.__ModuleLoader__.load({
       .pptw-main-panel .pptw-thumbs{padding:10px 22px;gap:10px}
       .pptw-main-panel .pptw-thumb{width:124px;height:70px;border-radius:7px}
       .pptw-main-panel .pptw-thumb .num,.pptw-main-panel .pptw-thumb .badge{font-size:11px}
+      .pptw-main-panel .pptw-ann-panel{flex-basis:344px;width:344px}
+      .pptw-main-panel .pptw-ann-head{padding:12px 14px}
+      .pptw-main-panel .pptw-ann-head .title{font-size:14px}
+      .pptw-main-panel .pptw-ann-count{height:24px;font-size:12px}
+      .pptw-main-panel .pptw-ann-list{padding:10px;gap:10px}
+      .pptw-main-panel .pptw-ann-card{border-radius:11px}
+      .pptw-main-panel .pptw-ann-card-head{padding:10px 11px;gap:9px}
+      .pptw-main-panel .pptw-ann-badge{width:25px;height:25px;font-size:13px}
+      .pptw-main-panel .pptw-ann-title{font-size:13px}
+      .pptw-main-panel .pptw-ann-snippet{font-size:12px}
+      .pptw-main-panel .pptw-ann-edit{font-size:12px}
+      .pptw-main-panel .pptw-ann-card-body{padding:11px;gap:10px}
+      .pptw-main-panel .pptw-ann-card-body label{font-size:12px}
+      .pptw-main-panel .pptw-ann-card-body textarea.pptw-field{min-height:82px}
       .pptw-main-panel .pptw-actions{padding:12px 22px;gap:10px}
       .pptw-main-panel .pptw-banner{padding:9px 22px;font-size:13px}
       .pptw-main-panel .pptw-empty .drop{max-width:580px;padding:42px 34px}
@@ -284,6 +327,7 @@ window.__ModuleLoader__.load({
       const saveTimer = useRef(null)
       const editorRef = useRef(null)
       const editingIdRef = useRef(null)
+      const annCardRefs = useRef(new Map())
       const dirtyRef = useRef(false)
       const deckRef = useRef(null)
       const pageIndexRef = useRef(0)
@@ -448,6 +492,12 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [editingId, deck && deck.id])
 
+      useEffect(() => {
+        if (!editingId) return
+        const card = annCardRefs.current.get(editingId)
+        if (card && typeof card.scrollIntoView === 'function') card.scrollIntoView({ block: 'nearest' })
+      }, [editingId])
+
       const lockedNow = Boolean(deck && deck.activeRound)
       const readOnly = lockedNow || Boolean(historyPreview)
       const currentVersion = deck && deck.currentVersion
@@ -490,6 +540,12 @@ window.__ModuleLoader__.load({
         setEditor(next); editorRef.current = next
         clearTimeout(saveTimer.current); dirtyRef.current = false
         await persistEditor(editingIdRef.current, next)
+      }
+      const selectAnnotation = async (id) => {
+        if (readOnly || !id || editingIdRef.current === id) return
+        await flushEditor()
+        setShowIcons(false)
+        setEditingId(id)
       }
       const closeEditor = async () => {
         await flushEditor()
@@ -590,6 +646,7 @@ window.__ModuleLoader__.load({
         const geometry = geometryFromTool(g.tool, g.start, g.current, g.points)
         if (isDegenerate(g.tool, geometry)) return
         try {
+          await flushEditor()
           const before = new Set((deckRef.current ? deckRef.current.annotations : []).map((a) => a.id))
           const data = await postJson(`/decks/${encodeURIComponent(deckRef.current.id)}/annotations`, {
             pageIndex: pageIndexRef.current, tool: g.tool, geometry, intent: null, text: '',
@@ -610,8 +667,7 @@ window.__ModuleLoader__.load({
           return
         }
         if (g.type === 'pick') {
-          setShowIcons(false)
-          setEditingId(g.id)
+          await selectAnnotation(g.id)
           return
         }
         if (g.type === 'draw') {
@@ -981,9 +1037,8 @@ window.__ModuleLoader__.load({
         return h('svg', { className: 'pptw-svg', viewBox: `0 0 ${baseW} ${baseH}`, preserveAspectRatio: 'none' }, pieces)
       }
 
-      const renderBubble = () => {
-        if (!deck || !editorAnnotation || !editor || readOnly) return null
-        const a = editorAnnotation
+      const renderEditorFields = (a) => {
+        if (!deck || !editor) return []
         const meta = deck.materials || []
         const missing = a.missing || []
         const setIntent = (value) => {
@@ -1014,16 +1069,6 @@ window.__ModuleLoader__.load({
               : editor.intent === 'add' && editor.addType === 'shape' ? '可补充位置、颜色或样式说明'
                 : editor.intent === 'replace-image' ? '可补充对替换图片的说明'
                   : '自由说明（可选）；不选意图只写一句说明也可以'
-        const anchorGeometry = dragPreviewId === a.id && gestureRef.current && gestureRef.current.previewGeometry ? gestureRef.current.previewGeometry : a.geometry
-        const anchor = boundsOf(anchorGeometry)
-        const stageLeft = viewportSize.w / 2 + view.panX + ((anchor.x + anchor.w) - 0.5) * baseW * view.zoom
-        const stageTop = viewportSize.h / 2 + view.panY + (anchor.y - 0.5) * baseH * view.zoom
-        const bubbleW = Math.max(220, Math.min(mainPanel ? 360 : 300, viewportSize.w - 20))
-        const preferLeft = stageLeft + 14 + bubbleW > viewportSize.w - 8
-        const desiredLeft = preferLeft ? stageLeft - bubbleW - 14 : stageLeft + 14
-        const left = clamp(desiredLeft, 8, Math.max(8, viewportSize.w - bubbleW - 8))
-        const top = clamp(stageTop - 10, 8, Math.max(8, viewportSize.h - 180))
-        const maxHeight = Math.max(200, viewportSize.h - top - 8)
         const role = editor.materials.map((ref, i) => {
           const m = meta.find((x) => x.id === ref.materialId)
           if (!m) return null
@@ -1037,39 +1082,29 @@ window.__ModuleLoader__.load({
           )
         }).filter(Boolean)
         const isImageUploadContext = editor.intent === 'replace-image' || (editor.intent === 'add' && (editor.addType === 'icon' || editor.addType === 'image'))
-        return h('div', {
-          className: 'pptw-bubble', style: { position: 'absolute', left: `${left}px`, top: `${top}px`, width: `${bubbleW}px`, maxHeight: `${maxHeight}px`, zIndex: 6 },
-          onPointerDown: (e) => e.stopPropagation(),
-        },
-          h('div', { className: 'pptw-bubble-head' },
-            h('span', null, `标注 #${a.number} · 第 ${a.pageIndex + 1} 页`),
-            h('div', { className: 'pptw-row' },
-              h('button', { type: 'button', className: 'pptw-btn small ghost', onClick: () => void closeEditor() }, '收起'),
-              h('button', { type: 'button', className: 'pptw-btn small danger', onClick: () => void deleteSelected() }, '删除'),
-            ),
-          ),
-          h('div', null,
+        return [
+          h('div', { key: 'intent' },
             h('label', null, '快捷意图（可与说明同时存在）'),
             h('div', { className: 'pptw-chips' }, INTENTS.map(([value, label]) => h('button', {
               key: value, type: 'button', className: `pptw-chip${editor.intent === value ? ' active' : ''}`,
               onClick: () => setIntent(value),
             }, label))),
           ),
-          editor.intent === 'add' ? h('div', null,
+          editor.intent === 'add' ? h('div', { key: 'add-type' },
             h('label', null, '要补什么'),
             h('div', { className: 'pptw-chips' }, ADD_TYPES.map(([value, label]) => h('button', {
               key: value, type: 'button', className: `pptw-chip${editor.addType === value ? ' active' : ''}`,
               onClick: () => setAddType(value),
             }, label))),
           ) : null,
-          editor.intent === 'add' && editor.addType === 'shape' ? h('div', null,
+          editor.intent === 'add' && editor.addType === 'shape' ? h('div', { key: 'shape-type' },
             h('label', null, '基本形状/线条'),
             h('select', { className: 'pptw-field', value: editor.shapeType || '', onChange: (e) => scheduleEditorSave({ ...editor, shapeType: e.target.value || null }) },
               h('option', { value: '' }, '不指定（只写描述）'),
               SHAPES.map(([value, label]) => h('option', { key: value, value }, label)),
             ),
           ) : null,
-          h('div', null,
+          h('div', { key: 'text' },
             h('label', null, placeholder),
             h('textarea', {
               className: 'pptw-field', value: editor.text, rows: 3, placeholder: '例如：把标题改成「季度增长回顾」，字号再大一点',
@@ -1077,7 +1112,7 @@ window.__ModuleLoader__.load({
               onBlur: () => { if (dirtyRef.current) void flushEditor() },
             }),
           ),
-          h('div', null,
+          h('div', { key: 'materials' },
             h('div', { className: 'pptw-row', style: { justifyContent: 'space-between', marginBottom: '4px' } },
               h('label', { style: { margin: 0 } }, '素材'),
               h('div', { className: 'pptw-row' },
@@ -1093,9 +1128,9 @@ window.__ModuleLoader__.load({
             ),
             role.length > 0 ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } }, role) : h('div', { className: 'pptw-hint' }, '换图需上传图片；补图标可选内置图标或上传。也可以把图片直接拖到画布或标注上。'),
           ),
-          missing.length > 0 ? h('div', { className: 'pptw-missing' }, `还未完成：${missing.join('；')}`) : h('div', { className: 'pptw-hint' }, '内容完整，提交时会发送这一条。'),
-          a.reason ? h('div', { className: 'pptw-missing' }, `上轮未完成：${a.reason}`) : null,
-        )
+          missing.length > 0 ? h('div', { key: 'status', className: 'pptw-missing' }, `还未完成：${missing.join('；')}`) : h('div', { key: 'status', className: 'pptw-hint' }, '内容完整，提交时会发送这一条。'),
+          a.reason ? h('div', { key: 'reason', className: 'pptw-missing' }, `上轮未完成：${a.reason}`) : null,
+        ].filter(Boolean)
       }
 
       const renderRoundBanner = () => {
@@ -1167,6 +1202,68 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const renderAnnotationSidebar = () => {
+        if (!deck || !currentVersion) return null
+        return h('aside', { className: 'pptw-ann-panel', 'aria-label': '本页标注' },
+          h('div', { className: 'pptw-ann-head' },
+            h('div', null,
+              h('div', { className: 'title' }, '本页标注'),
+              h('div', { className: 'pptw-hint' }, `第 ${pageIndex + 1} 页 · ${pageAnnotations.length} 条${readOnly ? ' · 只读' : ''}`),
+            ),
+            h('span', { className: 'pptw-ann-count', title: '当前页标注数量' }, String(pageAnnotations.length)),
+          ),
+          h('div', { className: 'pptw-ann-list' },
+            pageAnnotations.length === 0
+              ? h('div', { className: 'pptw-ann-empty' },
+                h('div', null, '这一页还没有标注。'),
+                h('div', null, readOnly ? '当前为只读视图。' : '在画布上拖拽矩形、箭头、手绘圈或高亮开始标注。'),
+                !readOnly ? h('div', null, '收起编辑器后，也可以在这里随时点开继续编辑。') : null,
+              )
+              : pageAnnotations.map((a) => {
+                const color = PALETTE[(a.number - 1) % PALETTE.length]
+                const active = editingId === a.id && Boolean(editor) && !readOnly
+                const intentLabel = a.intent ? (INTENT_LABELS[a.intent] || a.intent) : ''
+                const rawText = String(a.text || '').replace(/\s+/g, ' ').trim()
+                const snippet = rawText || intentLabel || '尚未填写修改说明'
+                const missingCount = Array.isArray(a.missing) ? a.missing.length : 0
+                return h('section', {
+                  key: a.id,
+                  ref: (el) => { if (el) annCardRefs.current.set(a.id, el); else annCardRefs.current.delete(a.id) },
+                  className: `pptw-ann-card${active ? ' active' : ''}`,
+                  'data-annotation-id': a.id,
+                },
+                  h('div', {
+                    className: 'pptw-ann-card-head', role: 'button', tabIndex: 0,
+                    title: readOnly ? '当前为只读视图' : active ? '正在编辑这条标注' : '点击编辑这条标注',
+                    onClick: () => { if (!active) void selectAnnotation(a.id) },
+                    onKeyDown: (e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && !active) { e.preventDefault(); void selectAnnotation(a.id) }
+                    },
+                  },
+                    h('span', { className: 'pptw-ann-badge', style: { background: color } }, String(a.number)),
+                    h('div', { className: 'pptw-ann-summary' },
+                      h('div', { className: 'pptw-ann-title' },
+                        `标注 #${a.number}`,
+                        h('span', { className: 'pptw-ann-tool' }, TOOL_LABELS[a.tool] || a.tool || '标注'),
+                        h('span', { className: `pptw-ann-state ${a.complete ? 'ok' : 'todo'}` }, a.complete ? '内容完整' : `缺 ${missingCount || 1} 项`),
+                      ),
+                      h('div', { className: 'pptw-ann-snippet', title: rawText || intentLabel || '尚未填写修改说明' }, snippet),
+                    ),
+                    h('span', { className: 'pptw-ann-edit' }, readOnly ? '只读' : active ? '编辑中' : '编辑'),
+                  ),
+                  active ? h('div', { className: 'pptw-ann-card-body' },
+                    h('div', { className: 'pptw-editor-fields' }, renderEditorFields(a)),
+                    h('div', { className: 'pptw-ann-card-actions' },
+                      h('button', { type: 'button', className: 'pptw-btn small', onClick: () => void closeEditor() }, '收起'),
+                      h('button', { type: 'button', className: 'pptw-btn small danger', onClick: () => void deleteSelected() }, '删除'),
+                    ),
+                  ) : null,
+                )
+              }),
+          ),
+        )
+      }
+
       const renderMain = () => {
         if (!deck || !currentVersion) {
           return h('div', {
@@ -1196,7 +1293,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'pptw-thumbs', role: 'tablist', 'aria-label': '幻灯片页' }, Array.from({ length: currentVersion.pageCount }, (_, i) => h('button', {
             key: i, type: 'button', className: `pptw-thumb${i === pageIndex ? ' active' : ''}`, title: `第 ${i + 1} 页`, onClick: () => { setPageIndex(i); setView((v) => ({ ...v, panX: 0, panY: 0 })); void closeEditor() },
           }, h('img', { src: `${API}/decks/${encodeURIComponent(deck.id)}/versions/${encodeURIComponent(currentVersion.id)}/pages/${i}.png?t=${encodeURIComponent(currentVersion.hash)}`, alt: `第 ${i + 1} 页`, loading: 'lazy' }), h('span', { className: 'num' }, i + 1), countByPage.get(i) ? h('span', { className: 'badge' }, countByPage.get(i)) : null))),
-          h('div', { className: 'pptw-canvas-area' },
+          h('div', { className: 'pptw-workspace' },
+            h('div', { className: 'pptw-canvas-area' },
             h('div', {
               className: `pptw-canvas-viewport${dropActive ? ' drop-active' : ''}`, ref: setViewportEl,
               onWheel, onDragOver: (e) => { e.preventDefault(); if (isImageDrop) setDropActive(true) },
@@ -1222,10 +1320,11 @@ window.__ModuleLoader__.load({
                 h('button', { type: 'button', className: 'pptw-btn small', onClick: () => setHistoryPreview(null) }, '返回当前'),
               ) : null,
               comparing ? h('div', { className: 'pptw-readonly' }, h('span', null, `对比中：v${(deck.versions.find((v) => v.id === currentVersion.parentVersionId) || {}).number ?? '?'} 修改前`)) : null,
-              renderBubble(),
             ),
             renderHistoryPanel(),
             renderIconPanel(),
+          ),
+            renderAnnotationSidebar(),
           ),
         )
       }

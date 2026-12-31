@@ -1,6 +1,6 @@
 {
   "name": "dsh-ppt-polish",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "PPT 精修工作台：在 DSH 中框选原生 PPTX 的局部，让 AI 精细改稿、校验并版本化，补足整份生成后局部不满意的最后一公里。",
   "license": "MIT",
   "author": "s2396",
